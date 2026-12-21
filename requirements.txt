@@ -1,0 +1,14 @@
+fastapi
+uvicorn[standard]
+sqlalchemy[asyncio]
+asyncpg
+redis
+pydantic
+pydantic-settings
+pyjwt
+passlib[bcrypt]
+python-multipart
+httpx
+google-genai
+pytest
+pytest-asyncio

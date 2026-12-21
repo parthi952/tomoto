@@ -1,0 +1,24 @@
+# Environment & secrets
+.env
+.env.*
+
+# Virtual environments
+venv/
+.venv/
+.venv-wsl/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Testing & tooling
+.pytest_cache/
+.coverage
+htmlcov/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

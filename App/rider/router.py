@@ -1,0 +1,101 @@
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from passlib.context import CryptContext
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from App.rider.schemas.schemas import (
+    RiderCreate,
+    RiderLocationUpdate,
+    RiderLogin,
+    RiderOrderStatusUpdate,
+    TokenOut,
+)
+from connectionDB import get_db
+from middleware.auth import create_access_token, require_rider
+from module.restaurant import Order
+from module.rider import Rider
+
+router = APIRouter(prefix="/rider", tags=["Rider"])
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+
+@router.post("/register", status_code=status.HTTP_201_CREATED)
+async def register_rider(payload: RiderCreate, db: AsyncSession = Depends(get_db)):
+    existing = await db.scalar(
+        select(Rider.id).where((Rider.email == payload.email) | (Rider.phone == payload.phone))
+    )
+    if existing:
+        raise HTTPException(status_code=409, detail="Email or phone already registered")
+
+    rider = Rider(
+        name=payload.name,
+        email=payload.email,
+        phone=payload.phone,
+        password_hash=pwd_context.hash(payload.password),
+        vehicle_type=payload.vehicle_type,
+    )
+    db.add(rider)
+    await db.commit()
+    await db.refresh(rider)
+    return {"id": rider.id, "name": rider.name, "email": rider.email}
+
+
+@router.post("/login", response_model=TokenOut)
+async def login_rider(payload: RiderLogin, db: AsyncSession = Depends(get_db)):
+    rider = await db.scalar(select(Rider).where(Rider.email == payload.email))
+    if not rider or not pwd_context.verify(payload.password, rider.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    token = create_access_token({"sub": str(rider.id), "role": "rider"})
+    return TokenOut(access_token=token)
+
+
+@router.patch("/availability")
+async def update_availability(
+    payload: RiderLocationUpdate,
+    user: dict = Depends(require_rider),
+    db: AsyncSession = Depends(get_db),
+):
+    rider = await db.get(Rider, int(user["sub"]))
+    if not rider:
+        raise HTTPException(status_code=404, detail="Rider not found")
+
+    rider.is_available = payload.is_available
+    rider.current_lat = payload.current_lat
+    rider.current_lng = payload.current_lng
+    await db.commit()
+    return {"is_available": rider.is_available}
+
+
+@router.get("/orders")
+async def list_assigned_orders(
+    order_status: str = Query("preparing"),
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    user: dict = Depends(require_rider),
+    db: AsyncSession = Depends(get_db),
+):
+    # Uses idx_orders_rider_status
+    stmt = (
+        select(Order.id, Order.restaurant_id, Order.delivery_address, Order.status, Order.total_amount)
+        .where(Order.rider_id == int(user["sub"]), Order.status == order_status)
+        .limit(limit)
+        .offset(offset)
+    )
+    return list((await db.execute(stmt)).mappings().all())
+
+
+@router.patch("/orders/{order_id}/status")
+async def update_delivery_status(
+    order_id: int,
+    payload: RiderOrderStatusUpdate,
+    user: dict = Depends(require_rider),
+    db: AsyncSession = Depends(get_db),
+):
+    order = await db.get(Order, order_id)
+    if not order or order.rider_id != int(user["sub"]):
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    order.status = payload.status
+    await db.commit()
+    return {"order_id": order.id, "status": order.status}

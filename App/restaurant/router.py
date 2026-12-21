@@ -1,0 +1,102 @@
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from passlib.context import CryptContext
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from App.restaurant.schemas.schemas import (
+    MenuItemCreate,
+    OrderStatusUpdate,
+    RestaurantCreate,
+    RestaurantLogin,
+    TokenOut,
+)
+from connectionDB import get_db
+from middleware.auth import create_access_token, require_restaurant
+from module.restaurant import MenuItem, Order, Restaurant
+
+router = APIRouter(prefix="/restaurant", tags=["Restaurant"])
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+
+@router.post("/register", status_code=status.HTTP_201_CREATED)
+async def register_restaurant(payload: RestaurantCreate, db: AsyncSession = Depends(get_db)):
+    existing = await db.scalar(select(Restaurant.id).where(Restaurant.email == payload.email))
+    if existing:
+        raise HTTPException(status_code=409, detail="Email already registered")
+
+    restaurant = Restaurant(
+        name=payload.name,
+        email=payload.email,
+        phone=payload.phone,
+        password_hash=pwd_context.hash(payload.password),
+        cuisine_type=payload.cuisine_type,
+        address=payload.address,
+    )
+    db.add(restaurant)
+    await db.commit()
+    await db.refresh(restaurant)
+    return {"id": restaurant.id, "name": restaurant.name, "email": restaurant.email}
+
+
+@router.post("/login", response_model=TokenOut)
+async def login_restaurant(payload: RestaurantLogin, db: AsyncSession = Depends(get_db)):
+    restaurant = await db.scalar(select(Restaurant).where(Restaurant.email == payload.email))
+    if not restaurant or not pwd_context.verify(payload.password, restaurant.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    token = create_access_token({"sub": str(restaurant.id), "role": "restaurant"})
+    return TokenOut(access_token=token)
+
+
+@router.post("/menu", status_code=status.HTTP_201_CREATED)
+async def add_menu_item(
+    payload: MenuItemCreate,
+    user: dict = Depends(require_restaurant),
+    db: AsyncSession = Depends(get_db),
+):
+    item = MenuItem(
+        restaurant_id=int(user["sub"]),
+        name=payload.name,
+        description=payload.description,
+        price=payload.price,
+        category=payload.category,
+    )
+    db.add(item)
+    await db.commit()
+    await db.refresh(item)
+    return {"id": item.id, "name": item.name, "price": str(item.price)}
+
+
+@router.get("/orders")
+async def list_restaurant_orders(
+    order_status: str = Query("pending"),
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    user: dict = Depends(require_restaurant),
+    db: AsyncSession = Depends(get_db),
+):
+    # Uses idx_orders_restaurant_status
+    stmt = (
+        select(Order.id, Order.customer_id, Order.status, Order.total_amount, Order.created_at)
+        .where(Order.restaurant_id == int(user["sub"]), Order.status == order_status)
+        .order_by(Order.created_at.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    return list((await db.execute(stmt)).mappings().all())
+
+
+@router.patch("/orders/{order_id}/status")
+async def update_order_status(
+    order_id: int,
+    payload: OrderStatusUpdate,
+    user: dict = Depends(require_restaurant),
+    db: AsyncSession = Depends(get_db),
+):
+    order = await db.get(Order, order_id)
+    if not order or order.restaurant_id != int(user["sub"]):
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    order.status = payload.status
+    await db.commit()
+    return {"order_id": order.id, "status": order.status}
