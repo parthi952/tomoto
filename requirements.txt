@@ -12,3 +12,4 @@ httpx
 google-genai
 pytest
 pytest-asyncio
+bcrypt
