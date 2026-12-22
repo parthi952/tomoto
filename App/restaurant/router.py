@@ -12,6 +12,7 @@ from App.restaurant.schemas.schemas import (
 )
 from connectionDB import get_db
 from middleware.auth import create_access_token, require_restaurant
+from module.customer import Customer
 from module.restaurant import MenuItem, Order, Restaurant
 
 router = APIRouter(prefix="/restaurant", tags=["Restaurant"])
@@ -30,12 +31,19 @@ async def register_restaurant(payload: RestaurantCreate, db: AsyncSession = Depe
         phone=payload.phone,
         password_hash=pwd_context.hash(payload.password),
         cuisine_type=payload.cuisine_type,
+        logo_url=payload.logo_url,
         address=payload.address,
     )
     db.add(restaurant)
     await db.commit()
     await db.refresh(restaurant)
-    return {"id": restaurant.id, "name": restaurant.name, "email": restaurant.email}
+    return {
+        "id": restaurant.id,
+        "public_id": restaurant.public_id,
+        "name": restaurant.name,
+        "email": restaurant.email,
+        "logo_url": restaurant.logo_url,
+    }
 
 
 @router.post("/login", response_model=TokenOut)
@@ -45,7 +53,7 @@ async def login_restaurant(payload: RestaurantLogin, db: AsyncSession = Depends(
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
     token = create_access_token({"sub": str(restaurant.id), "role": "restaurant"})
-    return TokenOut(access_token=token)
+    return TokenOut(access_token=token, public_id=restaurant.public_id)
 
 
 @router.post("/menu", status_code=status.HTTP_201_CREATED)
@@ -58,13 +66,20 @@ async def add_menu_item(
         restaurant_id=int(user["sub"]),
         name=payload.name,
         description=payload.description,
+        image_url=payload.image_url,
         price=payload.price,
         category=payload.category,
     )
     db.add(item)
     await db.commit()
     await db.refresh(item)
-    return {"id": item.id, "name": item.name, "price": str(item.price)}
+    return {
+        "id": item.id,
+        "public_id": item.public_id,
+        "name": item.name,
+        "price": str(item.price),
+        "image_url": item.image_url,
+    }
 
 
 @router.get("/orders")
@@ -77,7 +92,16 @@ async def list_restaurant_orders(
 ):
     # Uses idx_orders_restaurant_status
     stmt = (
-        select(Order.id, Order.customer_id, Order.status, Order.total_amount, Order.created_at)
+        select(
+            Order.id,
+            Order.public_id,
+            Order.customer_id,
+            Customer.public_id.label("customer_public_id"),
+            Order.status,
+            Order.total_amount,
+            Order.created_at,
+        )
+        .join(Customer, Customer.id == Order.customer_id)
         .where(Order.restaurant_id == int(user["sub"]), Order.status == order_status)
         .order_by(Order.created_at.desc())
         .limit(limit)
@@ -99,4 +123,4 @@ async def update_order_status(
 
     order.status = payload.status
     await db.commit()
-    return {"order_id": order.id, "status": order.status}
+    return {"order_id": order.id, "order_public_id": order.public_id, "status": order.status}

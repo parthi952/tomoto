@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from passlib.context import CryptContext
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from App.rider.schemas.schemas import (
@@ -12,7 +13,7 @@ from App.rider.schemas.schemas import (
 )
 from connectionDB import get_db
 from middleware.auth import create_access_token, require_rider
-from module.restaurant import Order
+from module.restaurant import Order, Restaurant
 from module.rider import Rider
 
 router = APIRouter(prefix="/rider", tags=["Rider"])
@@ -32,12 +33,25 @@ async def register_rider(payload: RiderCreate, db: AsyncSession = Depends(get_db
         email=payload.email,
         phone=payload.phone,
         password_hash=pwd_context.hash(payload.password),
+        profile_image_url=payload.profile_image_url,
         vehicle_type=payload.vehicle_type,
     )
     db.add(rider)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        if getattr(exc.orig, "sqlstate", None) == "23505":
+            raise HTTPException(status_code=409, detail="Email or phone already registered") from exc
+        raise
     await db.refresh(rider)
-    return {"id": rider.id, "name": rider.name, "email": rider.email}
+    return {
+        "id": rider.id,
+        "public_id": rider.public_id,
+        "name": rider.name,
+        "email": rider.email,
+        "profile_image_url": rider.profile_image_url,
+    }
 
 
 @router.post("/login", response_model=TokenOut)
@@ -47,7 +61,7 @@ async def login_rider(payload: RiderLogin, db: AsyncSession = Depends(get_db)):
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
     token = create_access_token({"sub": str(rider.id), "role": "rider"})
-    return TokenOut(access_token=token)
+    return TokenOut(access_token=token, public_id=rider.public_id)
 
 
 @router.patch("/availability")
@@ -77,7 +91,16 @@ async def list_assigned_orders(
 ):
     # Uses idx_orders_rider_status
     stmt = (
-        select(Order.id, Order.restaurant_id, Order.delivery_address, Order.status, Order.total_amount)
+        select(
+            Order.id,
+            Order.public_id,
+            Order.restaurant_id,
+            Restaurant.public_id.label("restaurant_public_id"),
+            Order.delivery_address,
+            Order.status,
+            Order.total_amount,
+        )
+        .join(Restaurant, Restaurant.id == Order.restaurant_id)
         .where(Order.rider_id == int(user["sub"]), Order.status == order_status)
         .limit(limit)
         .offset(offset)
@@ -98,4 +121,4 @@ async def update_delivery_status(
 
     order.status = payload.status
     await db.commit()
-    return {"order_id": order.id, "status": order.status}
+    return {"order_id": order.id, "order_public_id": order.public_id, "status": order.status}

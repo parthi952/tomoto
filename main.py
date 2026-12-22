@@ -15,6 +15,22 @@ from connectionDB import Base, engine, get_db
 async def lifespan(_: FastAPI):
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        for statement in (
+            "ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS logo_url VARCHAR(2048)",
+            "ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS image_url VARCHAR(2048)",
+            "ALTER TABLE customers ADD COLUMN IF NOT EXISTS profile_image_url VARCHAR(2048)",
+            "ALTER TABLE riders ADD COLUMN IF NOT EXISTS profile_image_url VARCHAR(2048)",
+        ):
+            await conn.execute(text(statement))
+        for table in ("customers", "restaurants", "riders", "menu_items", "orders"):
+            for statement in (
+                f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS public_id UUID DEFAULT gen_random_uuid()",
+                f"UPDATE {table} SET public_id = gen_random_uuid() WHERE public_id IS NULL",
+                f"ALTER TABLE {table} ALTER COLUMN public_id SET DEFAULT gen_random_uuid()",
+                f"ALTER TABLE {table} ALTER COLUMN public_id SET NOT NULL",
+                f"CREATE UNIQUE INDEX IF NOT EXISTS uq_{table}_public_id ON {table} (public_id)",
+            ):
+                await conn.execute(text(statement))
     yield
 
 

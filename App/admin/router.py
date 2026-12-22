@@ -15,7 +15,11 @@ pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 
 @router.post("/register", response_model=AdminOut, status_code=status.HTTP_201_CREATED)
-async def register_admin(payload: AdminCreate, db: AsyncSession = Depends(get_db)):
+async def register_admin(
+    payload: AdminCreate,
+    _: dict = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
     existing = await db.scalar(select(Admin.id).where(Admin.email == payload.email))
     if existing:
         raise HTTPException(status_code=409, detail="Email already registered")
@@ -24,7 +28,7 @@ async def register_admin(payload: AdminCreate, db: AsyncSession = Depends(get_db
         name=payload.name,
         email=payload.email,
         password_hash=pwd_context.hash(payload.password),
-        role=payload.role,
+        role="admin",
     )
     db.add(admin)
     await db.commit()
@@ -63,7 +67,14 @@ async def list_restaurants(
     _: dict = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    stmt = select(Restaurant.id, Restaurant.name, Restaurant.cuisine_type, Restaurant.is_open, Restaurant.rating)
+    stmt = select(
+        Restaurant.id,
+        Restaurant.public_id,
+        Restaurant.name,
+        Restaurant.cuisine_type,
+        Restaurant.is_open,
+        Restaurant.rating,
+    )
     if is_open is not None:
         stmt = stmt.where(Restaurant.is_open == is_open)
     stmt = stmt.order_by(Restaurant.rating.desc()).limit(limit).offset(offset)
@@ -80,7 +91,15 @@ async def list_available_riders(
 ):
     # Uses partial index idx_riders_available
     stmt = (
-        select(Rider.id, Rider.name, Rider.phone, Rider.vehicle_type, Rider.current_lat, Rider.current_lng)
+        select(
+            Rider.id,
+            Rider.public_id,
+            Rider.name,
+            Rider.phone,
+            Rider.vehicle_type,
+            Rider.current_lat,
+            Rider.current_lng,
+        )
         .where(Rider.is_available.is_(True))
         .limit(limit)
         .offset(offset)
@@ -104,4 +123,10 @@ async def assign_rider(
 
     order.rider_id = rider_id
     await db.commit()
-    return {"message": "Rider assigned", "order_id": order_id, "rider_id": rider_id}
+    return {
+        "message": "Rider assigned",
+        "order_id": order_id,
+        "order_public_id": order.public_id,
+        "rider_id": rider_id,
+        "rider_public_id": rider.public_id,
+    }

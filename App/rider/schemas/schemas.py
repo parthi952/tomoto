@@ -1,4 +1,5 @@
 from decimal import Decimal
+from uuid import UUID
 from pydantic import BaseModel, EmailStr, Field
 
 
@@ -7,6 +8,7 @@ class RiderCreate(BaseModel):
     email: EmailStr
     phone: str = Field(min_length=7, max_length=20)
     password: str = Field(min_length=6)
+    profile_image_url: str | None = Field(default=None, max_length=2048)
     vehicle_type: str = Field(min_length=2, max_length=40)
 
 
@@ -27,4 +29,5 @@ class RiderOrderStatusUpdate(BaseModel):
 
 class TokenOut(BaseModel):
     access_token: str
+    public_id: UUID
     token_type: str = "bearer"

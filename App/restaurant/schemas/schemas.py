@@ -1,4 +1,5 @@
 from decimal import Decimal
+from uuid import UUID
 from pydantic import BaseModel, EmailStr, Field
 
 
@@ -8,6 +9,7 @@ class RestaurantCreate(BaseModel):
     phone: str = Field(min_length=7, max_length=20)
     password: str = Field(min_length=6)
     cuisine_type: str | None = None
+    logo_url: str | None = Field(default=None, max_length=2048)
     address: str = Field(min_length=5)
 
 
@@ -19,6 +21,7 @@ class RestaurantLogin(BaseModel):
 class MenuItemCreate(BaseModel):
     name: str = Field(min_length=2, max_length=150)
     description: str | None = None
+    image_url: str | None = Field(default=None, max_length=2048)
     price: Decimal = Field(ge=0)
     category: str | None = None
 
@@ -29,4 +32,5 @@ class OrderStatusUpdate(BaseModel):
 
 class TokenOut(BaseModel):
     access_token: str
+    public_id: UUID
     token_type: str = "bearer"

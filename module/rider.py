@@ -1,6 +1,7 @@
 from datetime import datetime
 from decimal import Decimal
-from sqlalchemy import BigInteger, Boolean, DateTime, Index, Numeric, String, Text, text
+from uuid import UUID, uuid4
+from sqlalchemy import BigInteger, Boolean, DateTime, Index, Numeric, String, Text, Uuid, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from connectionDB import Base
@@ -10,10 +11,17 @@ class Rider(Base):
     __tablename__ = "riders"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    public_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        default=uuid4,
+        server_default=text("gen_random_uuid()"),
+        nullable=False,
+    )
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     email: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
     phone: Mapped[str] = mapped_column(String(20), nullable=False, unique=True)
     password_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    profile_image_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     vehicle_type: Mapped[str] = mapped_column(String(40), nullable=False)
     is_available: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("TRUE"))
     current_lat: Mapped[Decimal | None] = mapped_column(Numeric(9, 6), nullable=True)
@@ -23,6 +31,7 @@ class Rider(Base):
     )
 
     __table_args__ = (
+        Index("uq_riders_public_id", "public_id", unique=True),
         Index(
             "idx_riders_available",
             "is_available",

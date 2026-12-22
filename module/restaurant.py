@@ -1,5 +1,6 @@
 from datetime import datetime
 from decimal import Decimal
+from uuid import UUID, uuid4
 from sqlalchemy import (
     BigInteger,
     Boolean,
@@ -11,6 +12,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    Uuid,
     desc,
     text,
 )
@@ -23,11 +25,18 @@ class Restaurant(Base):
     __tablename__ = "restaurants"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    public_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        default=uuid4,
+        server_default=text("gen_random_uuid()"),
+        nullable=False,
+    )
     name: Mapped[str] = mapped_column(String(150), nullable=False)
     email: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
     phone: Mapped[str] = mapped_column(String(20), nullable=False)
     password_hash: Mapped[str] = mapped_column(Text, nullable=False)
     cuisine_type: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    logo_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     address: Mapped[str] = mapped_column(Text, nullable=False)
     latitude: Mapped[Decimal | None] = mapped_column(Numeric(9, 6), nullable=True)
     longitude: Mapped[Decimal | None] = mapped_column(Numeric(9, 6), nullable=True)
@@ -38,6 +47,7 @@ class Restaurant(Base):
     )
 
     __table_args__ = (
+        Index("uq_restaurants_public_id", "public_id", unique=True),
         Index("idx_restaurants_open_cuisine", "is_open", "cuisine_type"),
         Index(
             "idx_restaurants_rating",
@@ -51,11 +61,18 @@ class MenuItem(Base):
     __tablename__ = "menu_items"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    public_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        default=uuid4,
+        server_default=text("gen_random_uuid()"),
+        nullable=False,
+    )
     restaurant_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("restaurants.id", ondelete="CASCADE"), nullable=False
     )
     name: Mapped[str] = mapped_column(String(150), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    image_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     price: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
     category: Mapped[str | None] = mapped_column(String(80), nullable=True)
     is_available: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("TRUE"))
@@ -64,6 +81,7 @@ class MenuItem(Base):
     )
 
     __table_args__ = (
+        Index("uq_menu_items_public_id", "public_id", unique=True),
         CheckConstraint("price >= 0", name="ck_menu_items_price_non_negative"),
         Index("idx_menu_items_restaurant_avail", "restaurant_id", "is_available"),
     )
@@ -73,6 +91,12 @@ class Order(Base):
     __tablename__ = "orders"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    public_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        default=uuid4,
+        server_default=text("gen_random_uuid()"),
+        nullable=False,
+    )
     customer_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("customers.id", ondelete="RESTRICT"), nullable=False
     )
@@ -93,6 +117,7 @@ class Order(Base):
     )
 
     __table_args__ = (
+        Index("uq_orders_public_id", "public_id", unique=True),
         CheckConstraint(
             "status IN ('pending', 'confirmed', 'preparing', 'picked_up', 'delivered', 'cancelled')",
             name="ck_orders_status_valid",

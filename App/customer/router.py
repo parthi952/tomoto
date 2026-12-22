@@ -33,6 +33,7 @@ async def register_customer(payload: CustomerCreate, db: AsyncSession = Depends(
         email=payload.email,
         phone=payload.phone,
         password_hash=pwd_context.hash(payload.password),
+        profile_image_url=payload.profile_image_url,
         address=payload.address,
     )
     db.add(customer)
@@ -50,7 +51,7 @@ async def login_customer(payload: CustomerLogin, db: AsyncSession = Depends(get_
         raise HTTPException(status_code=403, detail="Account disabled")
 
     token = create_access_token({"sub": str(customer.id), "role": "customer"})
-    return TokenOut(access_token=token)
+    return TokenOut(access_token=token, public_id=customer.public_id)
 
 
 @router.get("/restaurants")
@@ -63,7 +64,9 @@ async def browse_restaurants(
     # Uses idx_restaurants_open_cuisine & idx_restaurants_rating
     stmt = select(
         Restaurant.id,
+        Restaurant.public_id,
         Restaurant.name,
+        Restaurant.logo_url,
         Restaurant.cuisine_type,
         Restaurant.address,
         Restaurant.rating,
@@ -79,8 +82,10 @@ async def get_restaurant_menu(restaurant_id: int, db: AsyncSession = Depends(get
     # Uses idx_menu_items_restaurant_avail
     stmt = select(
         MenuItem.id,
+        MenuItem.public_id,
         MenuItem.name,
         MenuItem.description,
+        MenuItem.image_url,
         MenuItem.price,
         MenuItem.category,
     ).where(MenuItem.restaurant_id == restaurant_id, MenuItem.is_available.is_(True))
@@ -138,7 +143,12 @@ async def place_order(
         db.add(oi)
 
     await db.commit()
-    return {"order_id": order.id, "status": order.status, "total_amount": str(order.total_amount)}
+    return {
+        "order_id": order.id,
+        "order_public_id": order.public_id,
+        "status": order.status,
+        "total_amount": str(order.total_amount),
+    }
 
 
 @router.get("/orders")
@@ -150,7 +160,16 @@ async def my_orders(
 ):
     # Uses idx_orders_customer_created
     stmt = (
-        select(Order.id, Order.restaurant_id, Order.status, Order.total_amount, Order.created_at)
+        select(
+            Order.id,
+            Order.public_id,
+            Order.restaurant_id,
+            Restaurant.public_id.label("restaurant_public_id"),
+            Order.status,
+            Order.total_amount,
+            Order.created_at,
+        )
+        .join(Restaurant, Restaurant.id == Order.restaurant_id)
         .where(Order.customer_id == int(user["sub"]))
         .order_by(Order.created_at.desc())
         .limit(limit)
