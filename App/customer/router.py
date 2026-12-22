@@ -54,6 +54,34 @@ async def login_customer(payload: CustomerLogin, db: AsyncSession = Depends(get_
     return TokenOut(access_token=token, public_id=customer.public_id)
 
 
+@router.get("/me", response_model=CustomerOut)
+async def get_customer_profile(
+    user: dict = Depends(require_customer),
+    db: AsyncSession = Depends(get_db),
+):
+    customer = await db.get(Customer, int(user["sub"]))
+    if not customer:
+        raise HTTPException(status_code=404, detail="Customer not found")
+    return customer
+
+
+@router.patch("/me", response_model=CustomerOut)
+async def update_customer_profile(
+    payload: dict,
+    user: dict = Depends(require_customer),
+    db: AsyncSession = Depends(get_db),
+):
+    customer = await db.get(Customer, int(user["sub"]))
+    if not customer:
+        raise HTTPException(status_code=404, detail="Customer not found")
+    for field in ("name", "phone", "address"):
+        if field in payload and payload[field] is not None:
+            setattr(customer, field, payload[field])
+    await db.commit()
+    await db.refresh(customer)
+    return customer
+
+
 @router.get("/restaurants")
 async def browse_restaurants(
     cuisine_type: str | None = None,
@@ -88,6 +116,7 @@ async def get_restaurant_menu(restaurant_id: int, db: AsyncSession = Depends(get
         MenuItem.image_url,
         MenuItem.price,
         MenuItem.category,
+        MenuItem.image_url,
     ).where(MenuItem.restaurant_id == restaurant_id, MenuItem.is_available.is_(True))
     return list((await db.execute(stmt)).mappings().all())
 

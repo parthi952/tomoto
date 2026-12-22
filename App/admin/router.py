@@ -59,6 +59,22 @@ async def get_admin_profile(
     return admin
 
 
+@router.patch("/me", response_model=AdminOut)
+async def update_admin_profile(
+    payload: dict,
+    user: dict = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    admin = await db.get(Admin, int(user["sub"]))
+    if not admin:
+        raise HTTPException(status_code=404, detail="Admin not found")
+    if "name" in payload and payload["name"]:
+        admin.name = payload["name"]
+    await db.commit()
+    await db.refresh(admin)
+    return admin
+
+
 @router.get("/restaurants")
 async def list_restaurants(
     is_open: bool | None = None,

@@ -8,6 +8,7 @@ from App.admin.router import router as admin_router
 from App.customer.router import router as customer_router
 from App.restaurant.router import router as restaurant_router
 from App.rider.router import router as rider_router
+from service.websoket import ws_router
 from connectionDB import Base, engine, get_db
 
 
@@ -17,7 +18,8 @@ async def lifespan(_: FastAPI):
         await conn.run_sync(Base.metadata.create_all)
         for statement in (
             "ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS logo_url VARCHAR(2048)",
-            "ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS image_url VARCHAR(2048)",
+            "ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS image_url TEXT",
+            "ALTER TABLE menu_items ALTER COLUMN image_url TYPE TEXT",
             "ALTER TABLE customers ADD COLUMN IF NOT EXISTS profile_image_url VARCHAR(2048)",
             "ALTER TABLE riders ADD COLUMN IF NOT EXISTS profile_image_url VARCHAR(2048)",
         ):
@@ -48,6 +50,7 @@ app.include_router(admin_router)
 app.include_router(customer_router)
 app.include_router(restaurant_router)
 app.include_router(rider_router)
+app.include_router(ws_router)
 
 
 @app.get("/health")

@@ -24,6 +24,7 @@ class MenuItemCreate(BaseModel):
     image_url: str | None = Field(default=None, max_length=2048)
     price: Decimal = Field(ge=0)
     category: str | None = None
+    image_url: str | None = None
 
 
 class OrderStatusUpdate(BaseModel):

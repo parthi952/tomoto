@@ -64,6 +64,48 @@ async def login_rider(payload: RiderLogin, db: AsyncSession = Depends(get_db)):
     return TokenOut(access_token=token, public_id=rider.public_id)
 
 
+@router.get("/me")
+async def get_rider_profile(
+    user: dict = Depends(require_rider),
+    db: AsyncSession = Depends(get_db),
+):
+    rider = await db.get(Rider, int(user["sub"]))
+    if not rider:
+        raise HTTPException(status_code=404, detail="Rider not found")
+    return {
+        "id": rider.id,
+        "name": rider.name,
+        "email": rider.email,
+        "phone": rider.phone,
+        "vehicle_type": rider.vehicle_type,
+        "is_available": rider.is_available,
+    }
+
+
+@router.patch("/me")
+async def update_rider_profile(
+    payload: dict,
+    user: dict = Depends(require_rider),
+    db: AsyncSession = Depends(get_db),
+):
+    rider = await db.get(Rider, int(user["sub"]))
+    if not rider:
+        raise HTTPException(status_code=404, detail="Rider not found")
+    for field in ("name", "phone", "vehicle_type"):
+        if field in payload and payload[field] is not None:
+            setattr(rider, field, payload[field])
+    await db.commit()
+    await db.refresh(rider)
+    return {
+        "id": rider.id,
+        "name": rider.name,
+        "email": rider.email,
+        "phone": rider.phone,
+        "vehicle_type": rider.vehicle_type,
+        "is_available": rider.is_available,
+    }
+
+
 @router.patch("/availability")
 async def update_availability(
     payload: RiderLocationUpdate,

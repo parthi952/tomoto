@@ -56,6 +56,72 @@ async def login_restaurant(payload: RestaurantLogin, db: AsyncSession = Depends(
     return TokenOut(access_token=token, public_id=restaurant.public_id)
 
 
+@router.get("/me")
+async def get_restaurant_profile(
+    user: dict = Depends(require_restaurant),
+    db: AsyncSession = Depends(get_db),
+):
+    restaurant = await db.get(Restaurant, int(user["sub"]))
+    if not restaurant:
+        raise HTTPException(status_code=404, detail="Restaurant not found")
+    return {
+        "id": restaurant.id,
+        "name": restaurant.name,
+        "email": restaurant.email,
+        "phone": restaurant.phone,
+        "cuisine_type": restaurant.cuisine_type,
+        "address": restaurant.address,
+        "is_open": restaurant.is_open,
+    }
+
+
+@router.patch("/me")
+async def update_restaurant_profile(
+    payload: dict,
+    user: dict = Depends(require_restaurant),
+    db: AsyncSession = Depends(get_db),
+):
+    restaurant = await db.get(Restaurant, int(user["sub"]))
+    if not restaurant:
+        raise HTTPException(status_code=404, detail="Restaurant not found")
+    for field in ("name", "phone", "address", "cuisine_type"):
+        if field in payload and payload[field] is not None:
+            setattr(restaurant, field, payload[field])
+    await db.commit()
+    await db.refresh(restaurant)
+    return {
+        "id": restaurant.id,
+        "name": restaurant.name,
+        "email": restaurant.email,
+        "phone": restaurant.phone,
+        "cuisine_type": restaurant.cuisine_type,
+        "address": restaurant.address,
+        "is_open": restaurant.is_open,
+    }
+
+
+@router.get("/menu")
+async def list_my_menu(
+    user: dict = Depends(require_restaurant),
+    db: AsyncSession = Depends(get_db),
+):
+    # Uses idx_menu_items_restaurant_avail
+    stmt = (
+        select(
+            MenuItem.id,
+            MenuItem.name,
+            MenuItem.description,
+            MenuItem.price,
+            MenuItem.category,
+            MenuItem.image_url,
+            MenuItem.is_available,
+        )
+        .where(MenuItem.restaurant_id == int(user["sub"]))
+        .order_by(MenuItem.category, MenuItem.id.desc())
+    )
+    return list((await db.execute(stmt)).mappings().all())
+
+
 @router.post("/menu", status_code=status.HTTP_201_CREATED)
 async def add_menu_item(
     payload: MenuItemCreate,
