@@ -28,7 +28,7 @@ class MenuItemCreate(BaseModel):
 
 
 class OrderStatusUpdate(BaseModel):
-    status: str = Field(pattern="^(confirmed|preparing|cancelled)$")
+    status: str = Field(pattern="^(confirmed|preparing|ready|cancelled)$")
 
 
 class TokenOut(BaseModel):

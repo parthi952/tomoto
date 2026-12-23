@@ -1,6 +1,8 @@
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from redis.asyncio import Redis
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -9,7 +11,8 @@ from App.customer.router import router as customer_router
 from App.restaurant.router import router as restaurant_router
 from App.rider.router import router as rider_router
 from service.websoket import ws_router
-from connectionDB import Base, engine, get_db
+from connectionDB import Base, engine, get_db, settings
+from service.dispatch import ensure_dispatch_group, run_dispatch_worker
 
 
 @asynccontextmanager
@@ -33,7 +36,33 @@ async def lifespan(_: FastAPI):
                 f"CREATE UNIQUE INDEX IF NOT EXISTS uq_{table}_public_id ON {table} (public_id)",
             ):
                 await conn.execute(text(statement))
-    yield
+        await conn.execute(
+            text("ALTER TABLE orders DROP CONSTRAINT IF EXISTS ck_orders_status_valid")
+        )
+        await conn.execute(
+            text(
+                "ALTER TABLE orders ADD CONSTRAINT ck_orders_status_valid "
+                "CHECK (status IN ('pending', 'confirmed', 'preparing', 'ready', "
+                "'picked_up', 'delivered', 'cancelled'))"
+            )
+        )
+
+    redis_client = Redis.from_url(settings.REDIS_URL, decode_responses=True)
+    worker_stop = asyncio.Event()
+    worker_task = None
+    try:
+        await redis_client.ping()
+        await ensure_dispatch_group(redis_client)
+        app.state.dispatch_redis = redis_client
+        worker_task = asyncio.create_task(run_dispatch_worker(redis_client, worker_stop))
+        yield
+    finally:
+        worker_stop.set()
+        if worker_task is not None:
+            worker_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker_task
+        await redis_client.aclose()
 
 
 app = FastAPI(title="tomato-pulse API", lifespan=lifespan)

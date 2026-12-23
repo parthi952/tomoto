@@ -1,5 +1,6 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from passlib.context import CryptContext
+from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,6 +15,7 @@ from connectionDB import get_db
 from middleware.auth import create_access_token, require_restaurant
 from module.customer import Customer
 from module.restaurant import MenuItem, Order, Restaurant
+from service.dispatch import enqueue_order_ready
 
 router = APIRouter(prefix="/restaurant", tags=["Restaurant"])
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
@@ -180,6 +182,7 @@ async def list_restaurant_orders(
 async def update_order_status(
     order_id: int,
     payload: OrderStatusUpdate,
+    request: Request,
     user: dict = Depends(require_restaurant),
     db: AsyncSession = Depends(get_db),
 ):
@@ -189,4 +192,12 @@ async def update_order_status(
 
     order.status = payload.status
     await db.commit()
+    if order.status == "ready":
+        try:
+            await enqueue_order_ready(request.app.state.dispatch_redis, order.id)
+        except RedisError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Order status was updated, but dispatch could not be queued; retry the request",
+            ) from exc
     return {"order_id": order.id, "order_public_id": order.public_id, "status": order.status}

@@ -120,7 +120,7 @@ class Order(Base):
     __table_args__ = (
         Index("uq_orders_public_id", "public_id", unique=True),
         CheckConstraint(
-            "status IN ('pending', 'confirmed', 'preparing', 'picked_up', 'delivered', 'cancelled')",
+            "status IN ('pending', 'confirmed', 'preparing', 'ready', 'picked_up', 'delivered', 'cancelled')",
             name="ck_orders_status_valid",
         ),
         CheckConstraint("total_amount >= 0", name="ck_orders_total_non_negative"),

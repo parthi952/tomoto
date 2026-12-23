@@ -5,7 +5,7 @@
 | Item | Requirement | Status | File Path & Line Numbers |
 | :--- | :--- | :--- | :--- |
 | **1.1** | FastAPI app with OpenAPI docs at `/docs` | **PASS** | `main.py` (line 40) |
-| **1.2** | Async background dispatch worker (queue/pub-sub, never in HTTP handler) | **MISSING** | — |
+| **1.2** | Async background dispatch worker (queue/pub-sub, never in HTTP handler) | **PARTIAL** | `service/dispatch.py` (Redis Streams worker; the HTTP handler only enqueues READY events; rider assignment remains out of scope) |
 | **1.3** | Redis GEO / PostGIS rider locations + 60s TTL offline detection | **MISSING** | — (`redis` in `requirements.txt`, unused) |
 | **2.1** | `POST /api/orders` (`Idempotency-Key` header, returns `id`, `status`, `total`) | **MISSING** | Only `POST /customer/orders` exists in `App/customer/router.py` |
 | **2.2** | `POST /api/orders/{id}/status` | **MISSING** | Only `PATCH /restaurant/orders/{order_id}/status` & `PATCH /rider/orders/{order_id}/status` |
