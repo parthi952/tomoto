@@ -1,7 +1,5 @@
 from collections import defaultdict
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-
-ws_router = APIRouter(tags=["WebSocket"])
+from fastapi import WebSocket
 
 
 class ConnectionManager:
@@ -28,29 +26,15 @@ class ConnectionManager:
             except Exception:
                 self.disconnect(room, ws)
 
+    def get_active_rider_ids(self) -> set[int]:
+        ids: set[int] = set()
+        for room, conns in self.rooms.items():
+            if room.startswith("rider:") and conns:
+                try:
+                    ids.add(int(room.split(":", 1)[1]))
+                except ValueError:
+                    pass
+        return ids
+
 
 manager = ConnectionManager()
-
-
-@ws_router.websocket("/ws/orders/{order_id}")
-async def order_updates_ws(websocket: WebSocket, order_id: int):
-    room = f"order:{order_id}"
-    await manager.connect(room, websocket)
-    try:
-        while True:
-            data = await websocket.receive_json()
-            await manager.broadcast(room, {"order_id": order_id, **data})
-    except WebSocketDisconnect:
-        manager.disconnect(room, websocket)
-
-
-@ws_router.websocket("/ws/riders/{rider_id}")
-async def rider_location_ws(websocket: WebSocket, rider_id: int):
-    room = f"rider:{rider_id}"
-    await manager.connect(room, websocket)
-    try:
-        while True:
-            data = await websocket.receive_json()
-            await manager.broadcast(room, {"rider_id": rider_id, **data})
-    except WebSocketDisconnect:
-        manager.disconnect(room, websocket)

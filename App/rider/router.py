@@ -1,4 +1,6 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
+from service.order_state import assign_rider_atomic
+from service.websoket import manager
 from passlib.context import CryptContext
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -150,17 +152,52 @@ async def list_assigned_orders(
     return list((await db.execute(stmt)).mappings().all())
 
 
-@router.patch("/orders/{order_id}/status")
-async def update_delivery_status(
-    order_id: int,
-    payload: RiderOrderStatusUpdate,
+@router.get("/orders/available")
+async def list_available_orders(
     user: dict = Depends(require_rider),
     db: AsyncSession = Depends(get_db),
 ):
-    order = await db.get(Order, order_id)
-    if not order or order.rider_id != int(user["sub"]):
-        raise HTTPException(status_code=404, detail="Order not found")
+    stmt = (
+        select(
+            Order.id,
+            Order.public_id,
+            Order.status,
+            Order.total_amount,
+            Order.delivery_address,
+            Order.created_at,
+            Restaurant.name.label("restaurant_name"),
+        )
+        .join(Restaurant, Restaurant.id == Order.restaurant_id)
+        .where(Order.status == "ready", Order.rider_id.is_(None))
+        .order_by(Order.created_at.desc())
+        .limit(20)
+    )
+    return list((await db.execute(stmt)).mappings().all())
 
-    order.status = payload.status
-    await db.commit()
-    return {"order_id": order.id, "order_public_id": order.public_id, "status": order.status}
+
+@router.post("/orders/{order_id}/accept")
+async def accept_available_order(
+    order_id: int,
+    user: dict = Depends(require_rider),
+    db: AsyncSession = Depends(get_db),
+):
+    order, rider = await assign_rider_atomic(db, order_id, int(user["sub"]))
+    return {
+        "message": "Order accepted",
+        "order_id": order.id,
+        "status": order.status,
+        "rider_id": rider.id,
+    }
+
+
+@router.websocket("/ws/riders/{rider_id}")
+async def rider_location_ws(websocket: WebSocket, rider_id: int):
+    room = f"rider:{rider_id}"
+    await manager.connect(room, websocket)
+    try:
+        while True:
+            data = await websocket.receive_json()
+            await manager.broadcast(room, {"rider_id": rider_id, **data})
+    except (WebSocketDisconnect, RuntimeError):
+        manager.disconnect(room, websocket)
+

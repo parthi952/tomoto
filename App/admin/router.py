@@ -105,7 +105,10 @@ async def list_available_riders(
     _: dict = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    # Uses partial index idx_riders_available
+    # Uses partial index idx_riders_available + live WebSocket presence
+    active_ids = manager.get_active_rider_ids()
+    if not active_ids:
+        return []
     stmt = (
         select(
             Rider.id,
@@ -116,11 +119,15 @@ async def list_available_riders(
             Rider.current_lat,
             Rider.current_lng,
         )
-        .where(Rider.is_available.is_(True))
+        .where(Rider.is_available.is_(True), Rider.id.in_(active_ids))
         .limit(limit)
         .offset(offset)
     )
     return list((await db.execute(stmt)).mappings().all())
+
+
+from service.order_state import assign_rider_atomic
+from service.websoket import manager
 
 
 @router.patch("/orders/{order_id}/assign-rider/{rider_id}")
@@ -130,19 +137,12 @@ async def assign_rider(
     _: dict = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    order = await db.get(Order, order_id)
-    if not order:
-        raise HTTPException(status_code=404, detail="Order not found")
-    rider = await db.get(Rider, rider_id)
-    if not rider or not rider.is_available:
-        raise HTTPException(status_code=400, detail="Rider not available")
-
-    order.rider_id = rider_id
-    await db.commit()
+    order, rider = await assign_rider_atomic(db, order_id, rider_id)
     return {
         "message": "Rider assigned",
-        "order_id": order_id,
+        "order_id": order.id,
         "order_public_id": order.public_id,
-        "rider_id": rider_id,
+        "status": order.status,
+        "rider_id": rider.id,
         "rider_public_id": rider.public_id,
     }
