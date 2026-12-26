@@ -89,7 +89,8 @@ async def update_customer_profile(
 @router.get("/restaurants")
 async def browse_restaurants(
     cuisine_type: str | None = None,
-    limit: int = Query(20, ge=1, le=100),
+    search: str | None = None,
+    limit: int = Query(20, ge=1, le=200),
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
 ):
@@ -107,6 +108,13 @@ async def browse_restaurants(
     ).where(Restaurant.is_open.is_(True))
     if cuisine_type:
         stmt = stmt.where(Restaurant.cuisine_type == cuisine_type)
+    if search and search.strip():
+        pattern = f"%{search.strip()}%"
+        stmt = stmt.where(
+            (Restaurant.name.ilike(pattern))
+            | (Restaurant.cuisine_type.ilike(pattern))
+            | (Restaurant.address.ilike(pattern))
+        )
     stmt = stmt.order_by(Restaurant.rating.desc()).limit(limit).offset(offset)
     return list((await db.execute(stmt)).mappings().all())
 
