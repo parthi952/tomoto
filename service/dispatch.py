@@ -8,6 +8,7 @@ from uuid import uuid4
 from redis.asyncio import Redis
 from redis.exceptions import RedisError, ResponseError
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from connectionDB import AsyncSessionLocal
@@ -255,6 +256,8 @@ async def dispatch_order(redis: Redis, order_id: int) -> bool | None:
             return False
         for offer in pending_offers:
             offer.status = "EXPIRED"
+        if pending_offers:
+            await db.commit()
 
         already_offered = set(
             (
@@ -330,6 +333,10 @@ async def dispatch_order(redis: Redis, order_id: int) -> bool | None:
         db.add(offer)
         try:
             await db.commit()
+        except IntegrityError:
+            await db.rollback()
+            logger.info("Concurrent pending offer already exists for order %s", order_id)
+            return False
         except Exception:
             await db.rollback()
             raise
