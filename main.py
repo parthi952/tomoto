@@ -92,24 +92,28 @@ async def lifespan(_: FastAPI):
                     f"CREATE UNIQUE INDEX IF NOT EXISTS uq_{table}_public_id ON {table} (public_id)",
                 ):
                     await conn.execute(text(statement))
-        await conn.execute(
-            text("ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_latitude NUMERIC(9, 6)")
-        )
-        await conn.execute(
-            text(
-                "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_longitude NUMERIC(9, 6)"
+        async def has_column(table: str, column: str) -> bool:
+            return bool(
+                await conn.scalar(
+                    text(
+                        "SELECT 1 FROM information_schema.columns "
+                        "WHERE table_name = :t AND column_name = :c"
+                    ),
+                    {"t": table, "c": column},
+                )
             )
-        )
-        await conn.execute(
-            text("ALTER TABLE orders ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(255)")
-        )
-        await conn.execute(
-            text("ALTER TABLE orders ADD COLUMN IF NOT EXISTS idempotency_request_hash VARCHAR(64)")
-        )
-        await conn.execute(
-            text("ALTER TABLE riders ADD COLUMN IF NOT EXISTS capacity INTEGER NOT NULL DEFAULT 1")
-        )
-        await conn.execute(text("ALTER TABLE riders ADD COLUMN IF NOT EXISTS last_location_at TIMESTAMPTZ"))
+
+        for table, column, ddl in (
+            ("orders", "delivery_latitude", "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_latitude NUMERIC(9, 6)"),
+            ("orders", "delivery_longitude", "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_longitude NUMERIC(9, 6)"),
+            ("orders", "idempotency_key", "ALTER TABLE orders ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(255)"),
+            ("orders", "idempotency_request_hash", "ALTER TABLE orders ADD COLUMN IF NOT EXISTS idempotency_request_hash VARCHAR(64)"),
+            ("riders", "capacity", "ALTER TABLE riders ADD COLUMN IF NOT EXISTS capacity INTEGER NOT NULL DEFAULT 1"),
+            ("riders", "last_location_at", "ALTER TABLE riders ADD COLUMN IF NOT EXISTS last_location_at TIMESTAMPTZ"),
+        ):
+            if not await has_column(table, column):
+                await conn.execute(text(ddl))
+
         await conn.execute(
             text(
                 "DO $$ DECLARE definition TEXT; BEGIN "
@@ -131,9 +135,16 @@ async def lifespan(_: FastAPI):
                 "END IF; END $$"
             )
         )
-        await conn.execute(
-            text("ALTER TABLE orders ALTER COLUMN status SET DEFAULT 'PLACED'")
+        orders_status_default = await conn.scalar(
+            text(
+                "SELECT column_default FROM information_schema.columns "
+                "WHERE table_name = 'orders' AND column_name = 'status'"
+            )
         )
+        if not orders_status_default or "PLACED" not in orders_status_default:
+            await conn.execute(
+                text("ALTER TABLE orders ALTER COLUMN status SET DEFAULT 'PLACED'")
+            )
         await conn.execute(
             text(
                 "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint "
