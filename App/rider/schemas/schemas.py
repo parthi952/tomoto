@@ -10,6 +10,7 @@ class RiderCreate(BaseModel):
     password: str = Field(min_length=6)
     profile_image_url: str | None = Field(default=None, max_length=2048)
     vehicle_type: str = Field(min_length=2, max_length=40)
+    capacity: int = Field(default=1, ge=1, le=100)
 
 
 class RiderLogin(BaseModel):
@@ -24,7 +25,7 @@ class RiderLocationUpdate(BaseModel):
 
 
 class RiderOrderStatusUpdate(BaseModel):
-    status: str = Field(pattern="^(picked_up|delivered)$")
+    status: str = Field(pattern="^(PICKED_UP|DELIVERED|picked_up|delivered)$")
 
 
 class TokenOut(BaseModel):

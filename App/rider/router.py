@@ -1,11 +1,16 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
-from service.order_state import assign_rider_atomic
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
+import jwt
+from pydantic import ValidationError
+from redis.exceptions import RedisError
+from sqlalchemy import func, select
+from service.order_state import assign_rider_atomic, broadcast_order_event, normalize_order_status, validate_transition
 from service.websoket import manager
 from passlib.context import CryptContext
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from App.api.schemas import RiderLocationInput
 from App.rider.schemas.schemas import (
     RiderCreate,
     RiderLocationUpdate,
@@ -14,9 +19,10 @@ from App.rider.schemas.schemas import (
     TokenOut,
 )
 from connectionDB import get_db
-from middleware.auth import create_access_token, require_rider
+from middleware.auth import auth_settings, create_access_token, require_rider
 from module.restaurant import Order, Restaurant
 from module.rider import Rider
+from service.dispatch import update_rider_location
 
 router = APIRouter(prefix="/rider", tags=["Rider"])
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
@@ -37,6 +43,7 @@ async def register_rider(payload: RiderCreate, db: AsyncSession = Depends(get_db
         password_hash=pwd_context.hash(payload.password),
         profile_image_url=payload.profile_image_url,
         vehicle_type=payload.vehicle_type,
+        capacity=payload.capacity,
     )
     db.add(rider)
     try:
@@ -111,6 +118,7 @@ async def update_rider_profile(
 @router.patch("/availability")
 async def update_availability(
     payload: RiderLocationUpdate,
+    request: Request,
     user: dict = Depends(require_rider),
     db: AsyncSession = Depends(get_db),
 ):
@@ -121,13 +129,31 @@ async def update_availability(
     rider.is_available = payload.is_available
     rider.current_lat = payload.current_lat
     rider.current_lng = payload.current_lng
+    if payload.current_lat is not None and payload.current_lng is not None:
+        from datetime import datetime, timezone
+        from service.dispatch import update_rider_location
+
+        redis = getattr(request.app.state, "dispatch_redis", None)
+        if redis is None:
+            raise HTTPException(status_code=503, detail="Location service is unavailable")
+        rider.last_location_at = datetime.now(timezone.utc)
     await db.commit()
+    if payload.current_lat is not None and payload.current_lng is not None:
+        try:
+            await update_rider_location(
+                redis,
+                rider.id,
+                float(payload.current_lat),
+                float(payload.current_lng),
+            )
+        except RedisError as exc:
+            raise HTTPException(status_code=503, detail="Location service is unavailable") from exc
     return {"is_available": rider.is_available}
 
 
 @router.get("/orders")
 async def list_assigned_orders(
-    order_status: str = Query("preparing"),
+    order_status: str = Query("READY"),
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
     user: dict = Depends(require_rider),
@@ -145,7 +171,10 @@ async def list_assigned_orders(
             Order.total_amount,
         )
         .join(Restaurant, Restaurant.id == Order.restaurant_id)
-        .where(Order.rider_id == int(user["sub"]), Order.status == order_status)
+        .where(
+            Order.rider_id == int(user["sub"]),
+            Order.status == normalize_order_status(order_status),
+        )
         .limit(limit)
         .offset(offset)
     )
@@ -154,7 +183,7 @@ async def list_assigned_orders(
 
 @router.get("/orders/available")
 async def list_available_orders(
-    user: dict = Depends(require_rider),
+    _user: dict = Depends(require_rider),
     db: AsyncSession = Depends(get_db),
 ):
     stmt = (
@@ -168,7 +197,7 @@ async def list_available_orders(
             Restaurant.name.label("restaurant_name"),
         )
         .join(Restaurant, Restaurant.id == Order.restaurant_id)
-        .where(Order.status == "ready", Order.rider_id.is_(None))
+        .where(Order.status == "READY", Order.rider_id.is_(None))
         .order_by(Order.created_at.desc())
         .limit(20)
     )
@@ -190,14 +219,136 @@ async def accept_available_order(
     }
 
 
+@router.patch("/orders/{order_id}/status")
+async def update_rider_order_status(
+    order_id: int,
+    payload: RiderOrderStatusUpdate,
+    request: Request,
+    user: dict = Depends(require_rider),
+    db: AsyncSession = Depends(get_db),
+):
+    order = await db.get(Order, order_id, with_for_update=True)
+    if order is None:
+        raise HTTPException(status_code=404, detail="Order not found")
+    if order.rider_id != int(user["sub"]):
+        raise HTTPException(status_code=403, detail="Order is not assigned to this rider")
+
+    target_status = normalize_order_status(payload.status)
+    current_status = normalize_order_status(order.status)
+    if target_status != current_status:
+        validate_transition(current_status, target_status, "rider")
+        order.status = target_status
+        if target_status == "DELIVERED":
+            active_orders = await db.scalar(
+                select(func.count(Order.id)).where(
+                    Order.rider_id == order.rider_id,
+                    Order.id != order.id,
+                    Order.status.in_(("READY", "PICKED_UP")),
+                )
+            )
+            rider = await db.get(Rider, order.rider_id)
+            if rider:
+                rider.is_available = (active_orders or 0) < rider.capacity
+        await db.commit()
+        await db.refresh(order)
+    if target_status == "DELIVERED":
+        redis = getattr(request.app.state, "dispatch_redis", None)
+        if redis is None:
+            raise HTTPException(status_code=503, detail="Dispatch queue is unavailable")
+        try:
+            from service.dispatch import enqueue_waiting_orders
+
+            await enqueue_waiting_orders(redis, db)
+        except RedisError as exc:
+            raise HTTPException(status_code=503, detail="Dispatch queue is unavailable") from exc
+    await broadcast_order_event(order, event="order.status_updated", db=db)
+    return {"order_id": order.id, "status": normalize_order_status(order.status)}
+
+
 @router.websocket("/ws/riders/{rider_id}")
-async def rider_location_ws(websocket: WebSocket, rider_id: int):
+async def rider_location_ws(
+    websocket: WebSocket,
+    rider_id: int,
+    db: AsyncSession = Depends(get_db),
+):
+    token = websocket.query_params.get("token")
+    if not token:
+        await websocket.close(code=4401)
+        return
+    try:
+        user = jwt.decode(
+            token,
+            auth_settings.JWT_SECRET,
+            algorithms=[auth_settings.JWT_ALGORITHM],
+        )
+        actor_id = int(user["sub"])
+        role = user["role"]
+    except (jwt.InvalidTokenError, KeyError, TypeError, ValueError):
+        await websocket.close(code=4401)
+        return
+    if role not in {"rider", "admin"} or (role == "rider" and actor_id != rider_id):
+        await websocket.close(code=4403)
+        return
+    rider = await db.get(Rider, rider_id)
+    if rider is None:
+        await websocket.close(code=4404)
+        return
+    redis = getattr(websocket.app.state, "dispatch_redis", None)
+    if redis is None:
+        await websocket.close(code=1013)
+        return
+
     room = f"rider:{rider_id}"
     await manager.connect(room, websocket)
     try:
         while True:
             data = await websocket.receive_json()
-            await manager.broadcast(room, {"rider_id": rider_id, **data})
+            try:
+                location = RiderLocationInput.model_validate(data)
+            except ValidationError:
+                await websocket.send_json(
+                    {"error": {"code": "VALIDATION_ERROR", "message": "Invalid location payload"}}
+                )
+                continue
+
+            from datetime import datetime, timezone
+
+            rider.current_lat = location.latitude
+            rider.current_lng = location.longitude
+            rider.last_location_at = datetime.now(timezone.utc)
+            await db.commit()
+            try:
+                await update_rider_location(
+                    redis,
+                    rider.id,
+                    float(location.latitude),
+                    float(location.longitude),
+                )
+            except RedisError:
+                await websocket.send_json(
+                    {"error": {"code": "LOCATION_UNAVAILABLE", "message": "Location service unavailable"}}
+                )
+                continue
+
+            assigned_orders = (
+                await db.execute(
+                    select(Order).where(
+                        Order.rider_id == rider.id,
+                        Order.status.in_(("READY", "PICKED_UP")),
+                    )
+                )
+            ).scalars().all()
+            for order in assigned_orders:
+                await broadcast_order_event(order, event="rider.location_updated", db=db)
+            await manager.broadcast(
+                room,
+                {
+                    "event": "rider.location_updated",
+                    "rider_id": rider.id,
+                    "latitude": float(location.latitude),
+                    "longitude": float(location.longitude),
+                },
+            )
     except (WebSocketDisconnect, RuntimeError):
         manager.disconnect(room, websocket)
 

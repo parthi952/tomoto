@@ -14,6 +14,7 @@ from sqlalchemy import (
     Text,
     Uuid,
     desc,
+    func,
     text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -107,23 +108,34 @@ class Order(Base):
     rider_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("riders.id", ondelete="SET NULL"), nullable=True
     )
-    status: Mapped[str] = mapped_column(String(30), nullable=False, server_default="pending")
+    status: Mapped[str] = mapped_column(String(30), nullable=False, server_default="PLACED")
     total_amount: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
     delivery_address: Mapped[str] = mapped_column(Text, nullable=False)
+    delivery_latitude: Mapped[Decimal | None] = mapped_column(Numeric(9, 6), nullable=True)
+    delivery_longitude: Mapped[Decimal | None] = mapped_column(Numeric(9, 6), nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    idempotency_request_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("NOW()")
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=text("NOW()")
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("NOW()"),
+        onupdate=func.now(),
     )
 
     __table_args__ = (
         Index("uq_orders_public_id", "public_id", unique=True),
         CheckConstraint(
-            "status IN ('pending', 'confirmed', 'preparing', 'ready', 'picked_up', 'delivered', 'cancelled')",
+            "status IN ('PLACED', 'ACCEPTED', 'READY', 'PICKED_UP', 'DELIVERED', 'CANCELLED')",
             name="ck_orders_status_valid",
         ),
         CheckConstraint("total_amount >= 0", name="ck_orders_total_non_negative"),
+        CheckConstraint(
+            "(delivery_latitude IS NULL) = (delivery_longitude IS NULL)",
+            name="ck_orders_delivery_coordinates_pair",
+        ),
         Index("idx_orders_customer_created", "customer_id", desc("created_at")),
         Index("idx_orders_restaurant_status", "restaurant_id", "status", desc("created_at")),
         Index(
@@ -131,6 +143,19 @@ class Order(Base):
             "rider_id",
             "status",
             postgresql_where=text("rider_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_orders_customer_idempotency_key",
+            "customer_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
+        Index(
+            "idx_orders_dispatch_ready",
+            "created_at",
+            "id",
+            postgresql_where=text("status = 'READY' AND rider_id IS NULL"),
         ),
     )
 

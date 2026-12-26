@@ -1,23 +1,44 @@
 import asyncio
+import logging
 from contextlib import asynccontextmanager, suppress
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from redis.asyncio import Redis
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.responses import JSONResponse
+from fastapi.exceptions import RequestValidationError
 
 from App.admin.router import router as admin_router
+from App.api.eval import router as eval_router
+from App.api.orders import router as api_orders_router
+from App.api.payments import router as payments_router
+from App.api.riders import router as api_riders_router
+from App.api.support import router as support_router
 from App.customer.router import router as customer_router
 from App.restaurant.router import router as restaurant_router
 from App.rider.router import router as rider_router
-from connectionDB import Base, engine, get_db, settings
-from service.dispatch import ensure_dispatch_group, run_dispatch_worker
+from connectionDB import AsyncSessionLocal, Base, engine, get_db, settings
+from module import dispatch as _dispatch_models
+from module import payment as _payment_models
+from service.dispatch import ensure_dispatch_group, enqueue_waiting_orders, run_dispatch_worker
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.execute(text("DROP INDEX IF EXISTS uq_dispatch_offer_order_rider"))
+        await conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS idx_dispatch_offer_order_rider "
+                "ON dispatch_offers (order_id, rider_id)"
+            )
+        )
         for statement in (
             "ALTER TABLE restaurants ADD COLUMN IF NOT EXISTS logo_url VARCHAR(2048)",
             "ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS image_url TEXT",
@@ -36,13 +57,77 @@ async def lifespan(_: FastAPI):
             ):
                 await conn.execute(text(statement))
         await conn.execute(
-            text("ALTER TABLE orders DROP CONSTRAINT IF EXISTS ck_orders_status_valid")
+            text("ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_latitude NUMERIC(9, 6)")
         )
         await conn.execute(
             text(
+                "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_longitude NUMERIC(9, 6)"
+            )
+        )
+        await conn.execute(
+            text("ALTER TABLE orders ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(255)")
+        )
+        await conn.execute(
+            text("ALTER TABLE orders ADD COLUMN IF NOT EXISTS idempotency_request_hash VARCHAR(64)")
+        )
+        await conn.execute(
+            text("ALTER TABLE riders ADD COLUMN IF NOT EXISTS capacity INTEGER NOT NULL DEFAULT 1")
+        )
+        await conn.execute(text("ALTER TABLE riders ADD COLUMN IF NOT EXISTS last_location_at TIMESTAMPTZ"))
+        await conn.execute(
+            text(
+                "DO $$ DECLARE definition TEXT; BEGIN "
+                "SELECT pg_get_constraintdef(oid) INTO definition FROM pg_constraint "
+                "WHERE conname = 'ck_orders_status_valid' AND conrelid = 'orders'::regclass; "
+                "IF definition IS NULL OR position('PLACED' IN definition) = 0 THEN "
+                "ALTER TABLE orders DROP CONSTRAINT IF EXISTS ck_orders_status_valid; "
+                "UPDATE orders SET status = CASE lower(status) "
+                "WHEN 'pending' THEN 'PLACED' WHEN 'confirmed' THEN 'ACCEPTED' "
+                "WHEN 'preparing' THEN 'ACCEPTED' WHEN 'ready' THEN 'READY' "
+                "WHEN 'rider_assigned' THEN 'READY' WHEN 'picked_up' THEN 'PICKED_UP' "
+                "WHEN 'delivered' THEN 'DELIVERED' WHEN 'cancelled' THEN 'CANCELLED' "
+                "ELSE upper(status) END "
+                "WHERE status NOT IN ('PLACED', 'ACCEPTED', 'READY', 'PICKED_UP', "
+                "'DELIVERED', 'CANCELLED'); "
                 "ALTER TABLE orders ADD CONSTRAINT ck_orders_status_valid "
-                "CHECK (status IN ('pending', 'confirmed', 'preparing', 'ready', "
-                "'picked_up', 'delivered', 'cancelled'))"
+                "CHECK (status IN ('PLACED', 'ACCEPTED', 'READY', 'PICKED_UP', "
+                "'DELIVERED', 'CANCELLED')); "
+                "END IF; END $$"
+            )
+        )
+        await conn.execute(
+            text("ALTER TABLE orders ALTER COLUMN status SET DEFAULT 'PLACED'")
+        )
+        await conn.execute(
+            text(
+                "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint "
+                "WHERE conname = 'ck_orders_delivery_coordinates_pair' "
+                "AND conrelid = 'orders'::regclass) THEN "
+                "ALTER TABLE orders ADD CONSTRAINT ck_orders_delivery_coordinates_pair "
+                "CHECK ((delivery_latitude IS NULL) = (delivery_longitude IS NULL)); "
+                "END IF; END $$"
+            )
+        )
+        await conn.execute(
+            text(
+                "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint "
+                "WHERE conname = 'ck_riders_capacity_positive' "
+                "AND conrelid = 'riders'::regclass) THEN "
+                "ALTER TABLE riders ADD CONSTRAINT ck_riders_capacity_positive "
+                "CHECK (capacity > 0); END IF; END $$"
+            )
+        )
+        await conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_orders_customer_idempotency_key "
+                "ON orders (customer_id, idempotency_key) WHERE idempotency_key IS NOT NULL"
+            )
+        )
+        await conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS idx_orders_dispatch_ready "
+                "ON orders (created_at, id) "
+                "WHERE status = 'READY' AND rider_id IS NULL"
             )
         )
 
@@ -52,6 +137,19 @@ async def lifespan(_: FastAPI):
     try:
         await redis_client.ping()
         await ensure_dispatch_group(redis_client)
+        async with AsyncSessionLocal() as db:
+            page_size = 1000
+            offset = 0
+            while True:
+                queued = await enqueue_waiting_orders(
+                    redis_client,
+                    db,
+                    limit=page_size,
+                    offset=offset,
+                )
+                if queued < page_size:
+                    break
+                offset += queued
         app.state.dispatch_redis = redis_client
         worker_task = asyncio.create_task(run_dispatch_worker(redis_client, worker_stop))
         yield
@@ -66,6 +164,55 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="tomato-pulse API", lifespan=lifespan)
 
+
+@app.exception_handler(StarletteHTTPException)
+async def http_error_handler(_: Request, exc: StarletteHTTPException):
+    detail = exc.detail
+    message = detail if isinstance(detail, str) else "Request failed"
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "error": {
+                "code": f"HTTP_{exc.status_code}",
+                "message": message,
+                "details": detail if not isinstance(detail, str) else None,
+            }
+        },
+        headers=exc.headers,
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(_: Request, exc: RequestValidationError):
+    from fastapi.encoders import jsonable_encoder
+
+    return JSONResponse(
+        status_code=422,
+        content={
+            "error": {
+                "code": "VALIDATION_ERROR",
+                "message": "Request validation failed",
+                "details": jsonable_encoder(exc.errors()),
+            }
+        },
+    )
+
+
+@app.exception_handler(Exception)
+async def unhandled_error_handler(_: Request, exc: Exception):
+    logger.exception("Unhandled request failure", exc_info=exc)
+    return JSONResponse(
+        status_code=500,
+        content={
+            "error": {
+                "code": "INTERNAL_SERVER_ERROR",
+                "message": "An unexpected error occurred",
+                "details": None,
+            }
+        },
+    )
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173","*"],
@@ -75,6 +222,11 @@ app.add_middleware(
 )
 
 app.include_router(admin_router)
+app.include_router(api_orders_router)
+app.include_router(api_riders_router)
+app.include_router(eval_router)
+app.include_router(payments_router)
+app.include_router(support_router)
 app.include_router(customer_router)
 app.include_router(restaurant_router)
 app.include_router(rider_router)
@@ -85,5 +237,6 @@ async def health_check(db: AsyncSession = Depends(get_db)):
     try:
         await db.execute(text("SELECT 1"))
         return {"status": "ok", "database": "connected"}
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Database connection failed: {exc}")
+    except SQLAlchemyError as exc:
+        logger.exception("Health check database query failed")
+        raise HTTPException(status_code=503, detail="Database connection failed") from exc

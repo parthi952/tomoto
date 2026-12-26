@@ -37,7 +37,11 @@ def get_current_user(
             auth_settings.JWT_SECRET,
             algorithms=[auth_settings.JWT_ALGORITHM],
         )
-        if "sub" not in payload or "role" not in payload:
+        if (
+            not isinstance(payload.get("sub"), str)
+            or not payload["sub"].isdecimal()
+            or payload.get("role") not in {"customer", "restaurant", "rider", "admin"}
+        ):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid token payload",

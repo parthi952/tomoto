@@ -1,5 +1,6 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from passlib.context import CryptContext
+from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -7,7 +8,7 @@ from App.admin.schemas.schemas import AdminCreate, AdminLogin, AdminOut, TokenOu
 from connectionDB import get_db
 from middleware.auth import create_access_token, require_admin
 from module.admin import Admin
-from module.restaurant import Order, Restaurant
+from module.restaurant import Restaurant
 from module.rider import Rider
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
@@ -100,13 +101,19 @@ async def list_restaurants(
 
 @router.get("/riders/available")
 async def list_available_riders(
+    request: Request,
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
     _: dict = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    # Uses partial index idx_riders_available + live WebSocket presence
-    active_ids = manager.get_active_rider_ids()
+    redis = getattr(request.app.state, "dispatch_redis", None)
+    if redis is None:
+        raise HTTPException(status_code=503, detail="Location service is unavailable")
+    try:
+        active_ids = await online_rider_ids(redis)
+    except RedisError as exc:
+        raise HTTPException(status_code=503, detail="Location service is unavailable") from exc
     if not active_ids:
         return []
     stmt = (
@@ -127,7 +134,7 @@ async def list_available_riders(
 
 
 from service.order_state import assign_rider_atomic
-from service.websoket import manager
+from service.dispatch import online_rider_ids
 
 
 @router.patch("/orders/{order_id}/assign-rider/{rider_id}")

@@ -51,7 +51,9 @@ class FakeRedis:
 class FakeOrder:
     id = 42
     public_id = "order-public-id"
+    customer_id = 9
     restaurant_id = 7
+    rider_id = None
     status = "preparing"
 
 
@@ -60,7 +62,7 @@ class FakeDatabase:
         self.order = order
         self.commits = 0
 
-    async def get(self, model, order_id):
+    async def get(self, model, order_id, **kwargs):
         return self.order
 
     async def commit(self):
@@ -87,7 +89,7 @@ async def test_ready_status_enqueues_work_without_processing_it():
         db,
     )
 
-    assert result["status"] == "ready"
+    assert result["status"] == "READY"
     assert db.commits == 1
     assert redis.added == [
         (DISPATCH_STREAM, {"event": DISPATCH_EVENT, "order_id": "42"})
