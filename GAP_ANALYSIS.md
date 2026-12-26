@@ -42,6 +42,7 @@ Status reflects the current source and focused tests. Production PostgreSQL/Redi
 
 - Full pytest suite: **39 passed**. The VS Code test controller did not discover pytest tests, so the suite was run with the workspace-selected Python interpreter.
 - Run each test module separately and print per-module results with `.\venv\Scripts\python.exe run_module_tests.py`.
+- Optional WebSocket load test defaults to 5,000 messages over 10 connections; configure test-only `STRESS_TEST_TOKEN` and 10 unique orders owned by that customer in `STRESS_TEST_ORDER_IDS` before running `.\venv\Scripts\python.exe tests\stress_test.py`. The payload uses an invalid status so it exercises authenticated handling without changing order state.
 - Pylance syntax checks passed for the recently modified Python files; no errors were reported. Existing unused-variable/import hints remain in `App/rider/router.py` and `main.py`.
 - PostgreSQL/Redis startup migrations, database concurrency, live dispatch, payment provider integration, and Gemini connectivity remain unverified end-to-end.
 
