@@ -33,6 +33,27 @@ async def lifespan(_: FastAPI):
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.execute(text("DROP INDEX IF EXISTS uq_dispatch_offer_order_rider"))
+        for statement in (
+            "ALTER TABLE dispatch_offers ADD COLUMN IF NOT EXISTS public_id UUID DEFAULT gen_random_uuid()",
+            "UPDATE dispatch_offers SET public_id = gen_random_uuid() WHERE public_id IS NULL",
+            "ALTER TABLE dispatch_offers ALTER COLUMN public_id SET DEFAULT gen_random_uuid()",
+            "ALTER TABLE dispatch_offers ALTER COLUMN public_id SET NOT NULL",
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_dispatch_offers_public_id ON dispatch_offers (public_id)",
+            "ALTER TABLE dispatch_offers ADD COLUMN IF NOT EXISTS attempt INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE dispatch_offers ADD COLUMN IF NOT EXISTS accepted_at TIMESTAMPTZ",
+            "UPDATE dispatch_offers SET status = CASE lower(status) "
+            "WHEN 'offered' THEN 'PENDING' WHEN 'accepted' THEN 'ACCEPTED' "
+            "WHEN 'expired' THEN 'EXPIRED' WHEN 'declined' THEN 'REJECTED' "
+            "ELSE upper(status) END "
+            "WHERE status NOT IN ('PENDING', 'ACCEPTED', 'EXPIRED', 'REJECTED')",
+            "ALTER TABLE dispatch_offers ALTER COLUMN status SET DEFAULT 'PENDING'",
+            "ALTER TABLE dispatch_offers DROP CONSTRAINT IF EXISTS ck_dispatch_offers_status_valid",
+            "ALTER TABLE dispatch_offers DROP CONSTRAINT IF EXISTS ck_dispatch_offer_status",
+            "ALTER TABLE dispatch_offers ADD CONSTRAINT ck_dispatch_offer_status "
+            "CHECK (status IN ('PENDING', 'ACCEPTED', 'EXPIRED', 'REJECTED'))",
+            "ALTER TABLE payments ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
+        ):
+            await conn.execute(text(statement))
         await conn.execute(
             text(
                 "CREATE INDEX IF NOT EXISTS idx_dispatch_offer_order_rider "
