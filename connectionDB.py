@@ -10,7 +10,7 @@ class Settings(BaseSettings):
     PAYMENT_WEBHOOK_SECRET: str = "whsec_aiopen_r2_test"
     GEMINI_API_KEY: str | None = None
     GEMINI_MODEL: str = "gemini-2.5-flash"
-    CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
+    CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173,https://tomoto-repo.vercel.app"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

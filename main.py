@@ -241,7 +241,12 @@ allowed_origins = [
 ]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=allowed_origins or ["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=allowed_origins
+    or [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "https://tomoto-repo.vercel.app",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
