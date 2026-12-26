@@ -70,7 +70,7 @@ async def seed_bulk_dummy() -> None:
         customers = [
             Customer(
                 name=f"Customer {i + 1}",
-                email=f"cust_{tag}_{i + 1}@mepto.test",
+                email=f"cust_{tag}_{i + 1}@mepto.com",
                 phone=f"71{tag:05d}{i:03d}",
                 password_hash=hashed_password,
                 address=f"{i + 1} Anna Nagar, Chennai",
@@ -86,7 +86,7 @@ async def seed_bulk_dummy() -> None:
         restaurants = [
             Restaurant(
                 name=f"Kadai {i + 1} - {random.choice(CUISINES)}",
-                email=f"rest_{tag}_{i + 1}@mepto.test",
+                email=f"rest_{tag}_{i + 1}@mepto.com",
                 phone=f"72{tag:05d}{i:03d}",
                 password_hash=hashed_password,
                 cuisine_type=random.choice(CUISINES),
@@ -104,7 +104,7 @@ async def seed_bulk_dummy() -> None:
         riders = [
             Rider(
                 name=f"Rider {i + 1}",
-                email=f"rider_{tag}_{i + 1}@mepto.test",
+                email=f"rider_{tag}_{i + 1}@mepto.com",
                 phone=f"73{tag:05d}{i:03d}",
                 password_hash=hashed_password,
                 vehicle_type=random.choice(VEHICLES),

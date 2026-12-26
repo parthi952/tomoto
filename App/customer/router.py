@@ -101,6 +101,8 @@ async def browse_restaurants(
         Restaurant.logo_url,
         Restaurant.cuisine_type,
         Restaurant.address,
+        Restaurant.latitude,
+        Restaurant.longitude,
         Restaurant.rating,
     ).where(Restaurant.is_open.is_(True))
     if cuisine_type:
