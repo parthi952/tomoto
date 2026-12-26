@@ -260,19 +260,23 @@ async def unhandled_error_handler(_: Request, exc: Exception):
     )
 
 
-allowed_origins = [
-    origin.strip()
-    for origin in settings.CORS_ORIGINS.split(",")
-    if origin.strip() and origin.strip() != "*"
-]
+allowed_origins = list(
+    dict.fromkeys(
+        [
+            *[
+                origin.strip()
+                for origin in settings.CORS_ORIGINS.split(",")
+                if origin.strip() and origin.strip() != "*"
+            ],
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "https://tomoto-repo.vercel.app",
+        ]
+    )
+)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=allowed_origins
-    or [
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "https://tomoto-repo.vercel.app",
-    ],
+    allow_origins=allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
