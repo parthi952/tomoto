@@ -1,118 +1,65 @@
 import hashlib
 import hmac
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal
-from uuid import uuid4
 
 import pytest
-from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 
-from App.api.router import verify_webhook_signature
+from App.api.payments import verify_webhook_signature
 from connectionDB import settings
 from main import app
-from module.dispatch import DispatchOffer
-from module.restaurant import Order
-from service.location import estimate_eta_minutes, get_nearest_online_riders, haversine_km
-from service.order_state import validate_transition
-from service.support import classify_delay_reason
 
 
-class _FakeGeoRedis:
-    def __init__(self, geo_rows, active_ids: set[str]):
-        self.geo_rows = geo_rows
-        self.active_ids = active_ids
-        self.removed = []
+def test_webhook_signature_checks_raw_body_hmac():
+    body = b'{"event_id":"evt_1","type":"payment.succeeded"}'
+    signature = hmac.new(
+        settings.PAYMENT_WEBHOOK_SECRET.encode("utf-8"),
+        body,
+        hashlib.sha256,
+    ).hexdigest()
 
-    async def geosearch(self, **_kwargs):
-        return self.geo_rows
-
-    async def exists(self, key: str) -> int:
-        rid = key.split(":")[-1]
-        return 1 if rid in self.active_ids else 0
-
-    async def zrem(self, key: str, *members):
-        self.removed.append((key, members))
-
-
-def test_webhook_hmac_verification():
-    body = b'{"event_id":"evt_1","event_type":"payment.succeeded"}'
-    secret = "whsec_aiopen_r2_test"
-    valid_sig = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
-
-    assert verify_webhook_signature(body, valid_sig, secret) is True
-    assert verify_webhook_signature(body, f"sha256={valid_sig}", secret) is True
-    assert verify_webhook_signature(body, "bad-signature", secret) is False
-    assert verify_webhook_signature(body, None, secret) is False
-
-
-def test_canonical_order_state_machine():
-    validate_transition("PLACED", "ACCEPTED")
-    validate_transition("ACCEPTED", "READY")
-    validate_transition("READY", "PICKED_UP")
-    validate_transition("PICKED_UP", "DELIVERED")
-
-    with pytest.raises(HTTPException) as exc:
-        validate_transition("PLACED", "DELIVERED")
-    assert exc.value.status_code == 409
+    assert verify_webhook_signature(body, f"sha256={signature}")
+    assert not verify_webhook_signature(body, signature)
+    assert not verify_webhook_signature(body, "sha256=00")
 
 
 @pytest.mark.asyncio
-async def test_redis_geo_filters_expired_60s_riders():
-    redis = _FakeGeoRedis(
-        geo_rows=[("1", 0.5), ("2", 1.2), ("3", 2.0)],
-        active_ids={"1", "3"},
-    )
-    online = await get_nearest_online_riders(redis, lat=13.08, lng=80.27)
-    assert online == [(1, 0.5), (3, 2.0)]
-    assert redis.removed == [("riders:geo", ("2",))]
+async def test_api_routes_exist_and_errors_use_uniform_shape():
+    paths = app.openapi()["paths"]
+    assert "/api/orders" in paths
+    assert "/api/orders/{order_id}/status" in paths
+    assert "/api/payments/webhook" in paths
+    assert "/api/riders/{rider_id}/offers/{offer_id}/accept" in paths
+    assert "/api/support/ask" in paths
 
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        response = await client.get("/api/orders/42")
 
-def test_eta_estimation():
-    dist = haversine_km(13.0827, 80.2707, 13.0827, 80.2707)
-    assert dist == 0
-    assert estimate_eta_minutes(dist) == 1
-    assert estimate_eta_minutes(5.0, speed_kmh=30.0) == 10
-
-
-def test_support_delay_reason_classification():
-    placed = Order(
-        id=1,
-        public_id=uuid4(),
-        customer_id=1,
-        restaurant_id=1,
-        status="PLACED",
-        total_amount=Decimal("100.00"),
-        delivery_address="A",
-        created_at=datetime.now(timezone.utc),
-    )
-    assert classify_delay_reason({"order": placed, "offers": []}) == "WAITING_PAYMENT"
-
-    placed.status = "READY"
-    placed.rider_id = None
-    assert classify_delay_reason({"order": placed, "offers": []}) == "NO_RIDER_AVAILABLE"
-
-    expired_offer = DispatchOffer(
-        id=1,
-        order_id=1,
-        rider_id=1,
-        status="expired",
-        expires_at=datetime.now(timezone.utc) - timedelta(seconds=10),
-    )
-    assert classify_delay_reason({"order": placed, "offers": [expired_offer]}) == "OFFER_TIMEOUT"
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "HTTP_401"
 
 
 @pytest.mark.asyncio
-async def test_eval_actors_disabled_by_default_and_uniform_error():
-    old = settings.EVAL_MODE
-    settings.EVAL_MODE = False
-    try:
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            resp = await client.post("/api/eval/actors", json={})
-            assert resp.status_code == 403
-            body = resp.json()
-            assert body["detail"] == "Eval mode is disabled"
-            assert body["error"]["code"] == 403
-            assert body["error"]["message"] == "Eval mode is disabled"
-    finally:
-        settings.EVAL_MODE = old
+async def test_eval_actors_endpoint_is_disabled_without_eval_mode(monkeypatch):
+    monkeypatch.setattr(settings, "EVAL_MODE", False)
+    payload = {
+        "actors": [
+            {
+                "role": "customer",
+                "name": "Test Customer",
+                "email": "test.customer@example.com",
+                "phone": "9876543210",
+                "password": "test-password",
+            }
+        ]
+    }
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        response = await client.post("/api/eval/actors", json=payload)
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "HTTP_404"

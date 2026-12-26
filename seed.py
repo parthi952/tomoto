@@ -77,7 +77,7 @@ async def seed():
             customer_id=customer.id,
             restaurant_id=restaurant.id,
             rider_id=rider.id,
-            status="preparing",
+            status="ACCEPTED",
             total_amount=Decimal("280.00"),
             delivery_address=customer.address,
         )

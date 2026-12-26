@@ -1,6 +1,5 @@
 from decimal import Decimal
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from service.order_state import broadcast_order_event
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from passlib.context import CryptContext
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,6 +11,8 @@ from App.customer.schemas.schemas import (
     OrderCreate,
     TokenOut,
 )
+from App.api.orders import create_order as create_api_order
+from App.api.schemas import ApiOrderCreate, OrderItemInput
 from connectionDB import get_db
 from middleware.auth import create_access_token, require_customer
 from module.customer import Customer
@@ -36,6 +37,8 @@ async def register_customer(payload: CustomerCreate, db: AsyncSession = Depends(
         password_hash=pwd_context.hash(payload.password),
         profile_image_url=payload.profile_image_url,
         address=payload.address,
+        latitude=payload.latitude,
+        longitude=payload.longitude,
     )
     db.add(customer)
     await db.commit()
@@ -127,8 +130,33 @@ async def place_order(
     payload: OrderCreate,
     user: dict = Depends(require_customer),
     db: AsyncSession = Depends(get_db),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
     customer_id = int(user["sub"])
+    if idempotency_key is not None and not idempotency_key:
+        raise HTTPException(status_code=422, detail="Idempotency-Key cannot be empty")
+    if idempotency_key:
+        api_payload = ApiOrderCreate(
+            restaurant_id=payload.restaurant_id,
+            delivery_address=payload.delivery_address,
+            delivery_latitude=payload.delivery_latitude,
+            delivery_longitude=payload.delivery_longitude,
+            items=[
+                OrderItemInput(menu_item_id=item.menu_item_id, quantity=item.quantity)
+                for item in payload.items
+            ],
+        )
+        order = await create_api_order(api_payload, idempotency_key, user, db)
+        stored_order = await db.get(Order, order.id)
+        if stored_order is None:
+            raise HTTPException(status_code=500, detail="Created order could not be reloaded")
+        return {
+            "order_id": order.id,
+            "order_public_id": stored_order.public_id,
+            "status": order.status,
+            "total_amount": order.total,
+        }
+
     item_ids = [i.menu_item_id for i in payload.items]
 
     # Single batch query instead of N+1 queries
@@ -159,11 +187,20 @@ async def place_order(
             )
         )
 
+    customer = await db.get(Customer, customer_id)
+    if not customer:
+        raise HTTPException(status_code=404, detail="Customer not found")
     order = Order(
         customer_id=customer_id,
         restaurant_id=payload.restaurant_id,
         total_amount=total,
         delivery_address=payload.delivery_address,
+        delivery_latitude=payload.delivery_latitude
+        if payload.delivery_latitude is not None
+        else customer.latitude,
+        delivery_longitude=payload.delivery_longitude
+        if payload.delivery_longitude is not None
+        else customer.longitude,
     )
     db.add(order)
     await db.flush()
@@ -173,8 +210,6 @@ async def place_order(
         db.add(oi)
 
     await db.commit()
-    await db.refresh(order)
-    await broadcast_order_event(order, event="order.created")
     return {
         "order_id": order.id,
         "order_public_id": order.public_id,

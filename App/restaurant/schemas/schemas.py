@@ -1,6 +1,6 @@
 from decimal import Decimal
 from uuid import UUID
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, model_validator
 
 
 class RestaurantCreate(BaseModel):
@@ -11,6 +11,14 @@ class RestaurantCreate(BaseModel):
     cuisine_type: str | None = None
     logo_url: str | None = Field(default=None, max_length=2048)
     address: str = Field(min_length=5)
+    latitude: Decimal | None = Field(default=None, ge=-90, le=90)
+    longitude: Decimal | None = Field(default=None, ge=-180, le=180)
+
+    @model_validator(mode="after")
+    def require_coordinate_pair(self):
+        if (self.latitude is None) != (self.longitude is None):
+            raise ValueError("latitude and longitude must be provided together")
+        return self
 
 
 class RestaurantLogin(BaseModel):
@@ -28,7 +36,9 @@ class MenuItemCreate(BaseModel):
 
 
 class OrderStatusUpdate(BaseModel):
-    status: str = Field(pattern="^(confirmed|preparing|ready|cancelled)$")
+    status: str = Field(
+        pattern="^(ACCEPTED|READY|CANCELLED|confirmed|preparing|ready|cancelled)$"
+    )
 
 
 class TokenOut(BaseModel):

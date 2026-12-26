@@ -5,20 +5,15 @@ from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable
 from uuid import uuid4
 
-from fastapi import HTTPException
 from redis.asyncio import Redis
 from redis.exceptions import RedisError, ResponseError
-from sqlalchemy import select, update
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from connectionDB import AsyncSessionLocal, settings
+from connectionDB import AsyncSessionLocal
 from module.dispatch import DispatchOffer
 from module.restaurant import Order, Restaurant
 from module.rider import Rider
-from service.location import get_nearest_online_riders
-from service.order_state import READY_STATUSES, broadcast_order_event
-from service.websoket import manager
-
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +21,11 @@ DISPATCH_STREAM = "dispatch:orders"
 DISPATCH_GROUP = "dispatch-workers"
 DISPATCH_EVENT = "order.ready"
 PENDING_IDLE_MS = 30_000
+RIDER_GEO_KEY = "riders:locations"
+DISPATCH_RETRY_KEY = "dispatch:retries"
+RIDER_LOCATION_TTL_SECONDS = 60
+OFFER_TTL_SECONDS = 30
+MAX_DISPATCH_CANDIDATES = 100
 
 
 @dataclass(frozen=True)
@@ -41,6 +41,33 @@ async def enqueue_order_ready(redis: Redis, order_id: int) -> None:
         DISPATCH_STREAM,
         {"event": DISPATCH_EVENT, "order_id": str(order_id)},
     )
+
+
+async def enqueue_waiting_orders(
+    redis: Redis,
+    db: AsyncSession,
+    limit: int = MAX_DISPATCH_CANDIDATES,
+    offset: int = 0,
+) -> int:
+    order_ids = (
+        await db.execute(
+            select(Order.id)
+            .where(Order.status == "READY", Order.rider_id.is_(None))
+            .order_by(Order.created_at, Order.id)
+            .limit(limit)
+            .offset(offset)
+        )
+    ).scalars().all()
+    if not order_ids:
+        return 0
+    pipeline = redis.pipeline(transaction=False)
+    for order_id in order_ids:
+        pipeline.xadd(
+            DISPATCH_STREAM,
+            {"event": DISPATCH_EVENT, "order_id": str(order_id)},
+        )
+    await pipeline.execute()
+    return len(order_ids)
 
 
 async def ensure_dispatch_group(redis: Redis) -> None:
@@ -114,214 +141,268 @@ async def _read_messages(redis: Redis, consumer_name: str):
     )
 
 
-async def dispatch_order_to_nearest_rider(
-    db: AsyncSession,
-    redis: Redis,
-    order_id: int,
-    offer_ttl_seconds: int = settings.DISPATCH_OFFER_TTL_SECONDS,
-    radius_km: float = settings.RIDER_SEARCH_RADIUS_KM,
-) -> DispatchOffer | None:
-    now = datetime.now(timezone.utc)
+async def log_dispatch_job(job: DispatchJob) -> None:
+    logger.info("Order %s is ready for dispatch", job.order_id)
 
-    order_res = await db.execute(
-        select(Order).where(Order.id == order_id).with_for_update(skip_locked=True)
+
+async def update_rider_location(redis: Redis, rider_id: int, latitude: float, longitude: float) -> bool:
+    was_online = bool(await redis.exists(f"rider:location:{rider_id}"))
+    pipeline = redis.pipeline(transaction=True)
+    pipeline.geoadd(RIDER_GEO_KEY, [longitude, latitude, str(rider_id)])
+    pipeline.set(
+        f"rider:location:{rider_id}",
+        "1",
+        ex=RIDER_LOCATION_TTL_SECONDS,
     )
-    order = order_res.scalar_one_or_none()
-    if not order or order.status not in READY_STATUSES or order.rider_id is not None:
-        return None
+    await pipeline.execute()
+    return not was_online
 
-    # Expire overdue offers for this order
-    await db.execute(
-        update(DispatchOffer)
-        .where(
-            DispatchOffer.order_id == order_id,
-            DispatchOffer.status == "offered",
-            DispatchOffer.expires_at <= now,
+
+async def online_rider_ids(redis: Redis) -> set[int]:
+    members = await redis.zrange(RIDER_GEO_KEY, 0, -1)
+    if not members:
+        return set()
+    keys = [f"rider:location:{member}" for member in members]
+    online = await redis.mget(keys)
+    result = set()
+    offline_members = []
+    for member, heartbeat in zip(members, online):
+        if heartbeat is None:
+            offline_members.append(member)
+            continue
+        try:
+            result.add(int(member))
+        except ValueError:
+            logger.warning("Ignoring invalid rider GEO member %r", member)
+            offline_members.append(member)
+    if offline_members:
+        await redis.zrem(RIDER_GEO_KEY, *offline_members)
+    return result
+
+
+async def _geo_candidates(redis: Redis, restaurant: Restaurant) -> list[int]:
+    if restaurant.latitude is None or restaurant.longitude is None:
+        return []
+    results = await redis.geosearch(
+        RIDER_GEO_KEY,
+        longitude=float(restaurant.longitude),
+        latitude=float(restaurant.latitude),
+        radius=20,
+        unit="km",
+        sort="ASC",
+        count=MAX_DISPATCH_CANDIDATES,
+        withdist=True,
+    )
+    candidates = []
+    for result in results:
+        member = result[0] if isinstance(result, (tuple, list)) else result
+        try:
+            candidates.append((int(member), str(member)))
+        except (TypeError, ValueError):
+            continue
+    if not candidates:
+        return []
+    heartbeats = await redis.mget(
+        [f"rider:location:{redis_member}" for _, redis_member in candidates]
+    )
+    candidate_ids = []
+    stale_members = []
+    for (rider_id, redis_member), heartbeat in zip(candidates, heartbeats):
+        if heartbeat is None:
+            stale_members.append(redis_member)
+        else:
+            candidate_ids.append(rider_id)
+    if stale_members:
+        await redis.zrem(RIDER_GEO_KEY, *stale_members)
+    return candidate_ids
+
+
+async def dispatch_order(redis: Redis, order_id: int) -> bool | None:
+    async with AsyncSessionLocal() as db:
+        order = await db.get(Order, order_id)
+        if order is None or order.status != "READY" or order.rider_id is not None:
+            return False
+        restaurant = await db.get(Restaurant, order.restaurant_id)
+        if restaurant is None:
+            logger.error("Cannot dispatch order %s: restaurant does not exist", order_id)
+            return False
+
+        candidate_ids = await _geo_candidates(redis, restaurant)
+        if not candidate_ids:
+            logger.info("No online rider is near READY order %s", order_id)
+            return None
+
+        result = await db.execute(
+            select(Order)
+            .where(Order.id == order_id)
+            .with_for_update(skip_locked=True)
         )
-        .values(status="expired", responded_at=now)
-    )
+        locked_order = result.scalar_one_or_none()
+        if locked_order is None or locked_order.status != "READY" or locked_order.rider_id is not None:
+            return False
 
-    # Skip if an active unexpired offer already exists
-    active_offer = await db.scalar(
-        select(DispatchOffer.id).where(
-            DispatchOffer.order_id == order_id,
-            DispatchOffer.status == "offered",
-            DispatchOffer.expires_at > now,
-        )
-    )
-    if active_offer is not None:
-        await db.commit()
-        return None
-
-    # Riders already offered this order
-    prev_rider_ids = set(
-        (
-            await db.execute(
-                select(DispatchOffer.rider_id).where(DispatchOffer.order_id == order_id)
+        now = datetime.now(timezone.utc)
+        pending_offer_result = await db.execute(
+            select(DispatchOffer)
+            .where(
+                DispatchOffer.order_id == order_id,
+                DispatchOffer.status == "PENDING",
             )
+            .with_for_update()
         )
-        .scalars()
-        .all()
-    )
+        pending_offers = pending_offer_result.scalars().all()
+        if any(offer.expires_at > now for offer in pending_offers):
+            return False
+        for offer in pending_offers:
+            offer.status = "EXPIRED"
 
-    restaurant = await db.get(Restaurant, order.restaurant_id)
-    candidate_ids: list[int] = []
-    if restaurant and restaurant.latitude is not None and restaurant.longitude is not None:
-        nearest = await get_nearest_online_riders(
-            redis=redis,
-            lat=float(restaurant.latitude),
-            lng=float(restaurant.longitude),
-            radius_km=radius_km,
-            count=25,
+        already_offered = set(
+            (
+                await db.scalars(
+                    select(DispatchOffer.rider_id).where(
+                        DispatchOffer.order_id == order_id,
+                    )
+                )
+            ).all()
         )
-        candidate_ids = [rid for rid, _ in nearest if rid not in prev_rider_ids]
+        candidate_ids = [rider_id for rider_id in candidate_ids if rider_id not in already_offered]
+        if not candidate_ids:
+            return None
 
-    selected_rider: Rider | None = None
-    if candidate_ids:
-        for rid in candidate_ids:
-            rider_res = await db.execute(
-                select(Rider).where(Rider.id == rid).with_for_update(skip_locked=True)
+        riders_result = await db.execute(
+            select(Rider)
+            .where(
+                Rider.id.in_(candidate_ids),
+                Rider.is_available.is_(True),
             )
-            rider = rider_res.scalar_one_or_none()
-            if (
-                rider
-                and rider.is_available
-                and (rider.active_orders_count or 0) < (rider.capacity or 1)
-            ):
-                selected_rider = rider
+            .order_by(Rider.id)
+            .with_for_update(skip_locked=True)
+        )
+        riders = {rider.id: rider for rider in riders_result.scalars().all()}
+        if not riders:
+            return None
+
+        active_counts = dict(
+            (
+                await db.execute(
+                    select(Order.rider_id, func.count(Order.id))
+                    .where(
+                        Order.rider_id.in_(list(riders)),
+                        Order.status.in_(("READY", "PICKED_UP")),
+                    )
+                    .group_by(Order.rider_id)
+                )
+            ).all()
+        )
+        pending_rider_ids = set(
+            (
+                await db.scalars(
+                    select(DispatchOffer.rider_id).where(
+                        DispatchOffer.rider_id.in_(list(riders)),
+                        DispatchOffer.status == "PENDING",
+                        DispatchOffer.expires_at > datetime.now(timezone.utc),
+                    )
+                )
+            ).all()
+        )
+
+        chosen = None
+        for rider_id in candidate_ids:
+            rider = riders.get(rider_id)
+            if rider is None or rider_id in pending_rider_ids:
+                continue
+            if active_counts.get(rider_id, 0) < rider.capacity:
+                chosen = rider
                 break
-    else:
-        # Fallback: pick any available DB rider not already offered
-        stmt = select(Rider).where(
-            Rider.is_available.is_(True),
-            Rider.active_orders_count < Rider.capacity,
+        if chosen is None:
+            return None
+
+        offer_count = await db.scalar(
+            select(func.count(DispatchOffer.id)).where(DispatchOffer.order_id == order_id)
         )
-        if prev_rider_ids:
-            stmt = stmt.where(Rider.id.notin_(prev_rider_ids))
-        rider_res = await db.execute(stmt.limit(1).with_for_update(skip_locked=True))
-        selected_rider = rider_res.scalar_one_or_none()
+        offer = DispatchOffer(
+            order_id=order_id,
+            rider_id=chosen.id,
+            attempt=(offer_count or 0) + 1,
+            status="PENDING",
+            expires_at=now + timedelta(seconds=OFFER_TTL_SECONDS),
+        )
+        db.add(offer)
+        try:
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+        await db.refresh(offer)
 
-    if selected_rider is None:
-        await db.commit()
-        logger.info("No eligible rider found for order %s", order_id)
-        return None
-
-    offer = DispatchOffer(
-        order_id=order.id,
-        rider_id=selected_rider.id,
-        status="offered",
-        expires_at=now + timedelta(seconds=offer_ttl_seconds),
-    )
-    db.add(offer)
-    await db.commit()
-    await db.refresh(offer)
+    from service.websoket import manager
 
     await manager.broadcast(
-        f"rider:{selected_rider.id}",
+        f"rider:{chosen.id}",
         {
             "event": "dispatch.offer",
-            "offer_id": offer.id,
-            "order_id": order.id,
+            "offer_id": str(offer.public_id),
+            "order_id": order_id,
             "expires_at": offer.expires_at.isoformat(),
         },
     )
-    logger.info("Created dispatch offer %s for order %s -> rider %s", offer.id, order.id, selected_rider.id)
-    return offer
+    return True
 
 
-async def sweep_expired_offers(db: AsyncSession, redis: Redis) -> int:
+async def _schedule_dispatch_retry(redis: Redis, order_id: int, delay_seconds: int = 10) -> None:
+    retry_at = datetime.now(timezone.utc).timestamp() + delay_seconds
+    await redis.zadd(DISPATCH_RETRY_KEY, {str(order_id): retry_at})
+
+
+async def _process_dispatch_retries(redis: Redis) -> None:
+    now = datetime.now(timezone.utc).timestamp()
+    order_ids = await redis.zrangebyscore(
+        DISPATCH_RETRY_KEY,
+        min="-inf",
+        max=now,
+        start=0,
+        num=MAX_DISPATCH_CANDIDATES,
+    )
+    if not order_ids:
+        return
+    await redis.zrem(DISPATCH_RETRY_KEY, *order_ids)
+    for value in order_ids:
+        try:
+            order_id = int(value)
+        except (TypeError, ValueError):
+            logger.error("Discarding malformed dispatch retry %r", value)
+            continue
+        result = await dispatch_order(redis, order_id)
+        if result is None:
+            await _schedule_dispatch_retry(redis, order_id, delay_seconds=30)
+
+
+async def expire_dispatch_offers(db: AsyncSession) -> list[int]:
     now = datetime.now(timezone.utc)
-    expired_res = await db.execute(
+    result = await db.execute(
         select(DispatchOffer)
-        .where(DispatchOffer.status == "offered", DispatchOffer.expires_at <= now)
-        .with_for_update(skip_locked=True)
-    )
-    expired_offers = list(expired_res.scalars().all())
-    if not expired_offers:
-        return 0
-
-    order_ids: set[int] = set()
-    for offer in expired_offers:
-        offer.status = "expired"
-        offer.responded_at = now
-        order_ids.add(offer.order_id)
-    await db.commit()
-
-    for order_id in order_ids:
-        await dispatch_order_to_nearest_rider(db, redis, order_id)
-    return len(expired_offers)
-
-
-async def accept_dispatch_offer(
-    db: AsyncSession,
-    rider_id: int,
-    offer_id: int,
-) -> tuple[DispatchOffer, Order, Rider]:
-    now = datetime.now(timezone.utc)
-
-    offer_res = await db.execute(
-        select(DispatchOffer)
-        .where(DispatchOffer.id == offer_id)
-        .with_for_update(skip_locked=True)
-    )
-    offer = offer_res.scalar_one_or_none()
-    if not offer:
-        raise HTTPException(status_code=404, detail="Offer not found or locked")
-    if offer.rider_id != rider_id:
-        raise HTTPException(status_code=403, detail="Offer does not belong to this rider")
-    if offer.status != "offered":
-        raise HTTPException(status_code=409, detail=f"Offer is no longer active (status={offer.status})")
-    if offer.expires_at <= now:
-        offer.status = "expired"
-        offer.responded_at = now
-        await db.commit()
-        raise HTTPException(status_code=409, detail="Offer has expired")
-
-    order_res = await db.execute(
-        select(Order).where(Order.id == offer.order_id).with_for_update(skip_locked=True)
-    )
-    order = order_res.scalar_one_or_none()
-    if not order or order.rider_id is not None or order.status not in READY_STATUSES:
-        raise HTTPException(status_code=409, detail="Order is not available for assignment")
-
-    rider_res = await db.execute(
-        select(Rider).where(Rider.id == rider_id).with_for_update(skip_locked=True)
-    )
-    rider = rider_res.scalar_one_or_none()
-    if not rider or not rider.is_available:
-        raise HTTPException(status_code=409, detail="Rider is not available")
-
-    capacity = getattr(rider, "capacity", 1) or 1
-    active_count = getattr(rider, "active_orders_count", 0) or 0
-    if active_count >= capacity:
-        raise HTTPException(status_code=409, detail="Rider has reached maximum order capacity")
-
-    offer.status = "accepted"
-    offer.responded_at = now
-    order.rider_id = rider.id
-    rider.active_orders_count = active_count + 1
-    rider.is_available = rider.active_orders_count < capacity
-
-    await db.execute(
-        update(DispatchOffer)
         .where(
-            DispatchOffer.order_id == order.id,
-            DispatchOffer.id != offer.id,
-            DispatchOffer.status == "offered",
+            DispatchOffer.status == "PENDING",
+            DispatchOffer.expires_at <= now,
         )
-        .values(status="declined", responded_at=now)
+        .order_by(DispatchOffer.expires_at)
+        .limit(MAX_DISPATCH_CANDIDATES)
+        .with_for_update(skip_locked=True)
     )
+    expired = result.scalars().all()
+    order_ids = set()
+    for offer in expired:
+        offer.status = "EXPIRED"
+        order_ids.add(offer.order_id)
+    if expired:
+        await db.commit()
+    return list(order_ids)
 
-    await db.commit()
-    await db.refresh(order)
-    await db.refresh(offer)
 
-    await broadcast_order_event(order, event="order.rider_assigned")
-    return offer, order, rider
-
-
-async def log_dispatch_job(job: DispatchJob) -> None:
-    logger.info("Order %s is ready for dispatch", job.order_id)
+async def _handle_ready_job(redis: Redis, job: DispatchJob) -> None:
+    result = await dispatch_order(redis, job.order_id)
+    if result is None:
+        await _schedule_dispatch_retry(redis, job.order_id)
 
 
 async def run_dispatch_worker(
@@ -332,19 +413,7 @@ async def run_dispatch_worker(
     await ensure_dispatch_group(redis)
     consumer_name = f"dispatch-{uuid4()}"
 
-    async def default_handler(job: DispatchJob) -> None:
-        async with AsyncSessionLocal() as db:
-            await dispatch_order_to_nearest_rider(db, redis, job.order_id)
-
-    active_handler = handler or default_handler
-
     while not stop_event.is_set():
-        try:
-            async with AsyncSessionLocal() as db:
-                await sweep_expired_offers(db, redis)
-        except Exception:
-            logger.exception("Expired offer sweep failed")
-
         try:
             batches = await _read_messages(redis, consumer_name)
         except RedisError:
@@ -354,4 +423,18 @@ async def run_dispatch_worker(
 
         for _, messages in batches:
             for message_id, fields in messages:
+                active_handler = handler
+                if active_handler is None:
+                    active_handler = lambda job: _handle_ready_job(redis, job)
                 await _handle_message(redis, message_id, fields, active_handler)
+
+        if handler is None:
+            try:
+                async with AsyncSessionLocal() as db:
+                    expired_order_ids = await expire_dispatch_offers(db)
+                for order_id in expired_order_ids:
+                    if await dispatch_order(redis, order_id) is None:
+                        await _schedule_dispatch_retry(redis, order_id)
+                await _process_dispatch_retries(redis)
+            except Exception:
+                logger.exception("Could not process expired dispatch offers")

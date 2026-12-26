@@ -1,14 +1,14 @@
 from datetime import datetime
-from decimal import Decimal
+from uuid import UUID, uuid4
+
 from sqlalchemy import (
     BigInteger,
     CheckConstraint,
     DateTime,
     ForeignKey,
     Index,
-    Numeric,
     String,
-    Text,
+    Uuid,
     text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -20,56 +20,39 @@ class DispatchOffer(Base):
     __tablename__ = "dispatch_offers"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    public_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        default=uuid4,
+        server_default=text("gen_random_uuid()"),
+        nullable=False,
+    )
     order_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("orders.id", ondelete="CASCADE"), nullable=False
     )
     rider_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("riders.id", ondelete="CASCADE"), nullable=False
     )
-    status: Mapped[str] = mapped_column(String(20), nullable=False, server_default="offered")
+    status: Mapped[str] = mapped_column(String(20), nullable=False, server_default="PENDING")
+    attempt: Mapped[int] = mapped_column(nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("NOW()")
+    )
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=text("NOW()")
-    )
-    responded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
-        CheckConstraint(
-            "status IN ('offered', 'accepted', 'expired', 'declined')",
-            name="ck_dispatch_offers_status_valid",
+        Index("uq_dispatch_offers_public_id", "public_id", unique=True),
+        Index("idx_dispatch_offer_order_rider", "order_id", "rider_id"),
+        Index(
+            "uq_dispatch_offer_one_pending_per_order",
+            "order_id",
+            unique=True,
+            postgresql_where=text("status = 'PENDING'"),
         ),
-        Index("idx_dispatch_offers_rider_status", "rider_id", "status", "expires_at"),
-        Index("idx_dispatch_offers_order_status", "order_id", "status"),
-    )
-
-
-class Payment(Base):
-    __tablename__ = "payments"
-
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
-    order_id: Mapped[int] = mapped_column(
-        BigInteger, ForeignKey("orders.id", ondelete="CASCADE"), nullable=False
-    )
-    provider_payment_id: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
-    amount: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
-    status: Mapped[str] = mapped_column(String(30), nullable=False, server_default="pending")
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=text("NOW()")
-    )
-
-    __table_args__ = (
-        CheckConstraint("amount >= 0", name="ck_payments_amount_non_negative"),
-        Index("idx_payments_order_id", "order_id"),
-    )
-
-
-class WebhookEvent(Base):
-    __tablename__ = "webhook_events"
-
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
-    event_id: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
-    event_type: Mapped[str] = mapped_column(String(80), nullable=False)
-    payload: Mapped[str] = mapped_column(Text, nullable=False)
-    processed_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=text("NOW()")
+        Index("idx_dispatch_offers_rider_pending", "rider_id", "status", "expires_at"),
+        CheckConstraint("attempt > 0", name="ck_dispatch_offer_attempt_positive"),
+        CheckConstraint(
+            "status IN ('PENDING', 'ACCEPTED', 'EXPIRED', 'REJECTED')",
+            name="ck_dispatch_offer_status",
+        ),
     )
