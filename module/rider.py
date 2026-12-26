@@ -1,7 +1,7 @@
 from datetime import datetime
 from decimal import Decimal
 from uuid import UUID, uuid4
-from sqlalchemy import BigInteger, Boolean, DateTime, Index, Numeric, String, Text, Uuid, text
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, DateTime, Index, Integer, Numeric, String, Text, Uuid, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from connectionDB import Base
@@ -24,6 +24,8 @@ class Rider(Base):
     profile_image_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     vehicle_type: Mapped[str] = mapped_column(String(40), nullable=False)
     is_available: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("TRUE"))
+    capacity: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    active_orders_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     current_lat: Mapped[Decimal | None] = mapped_column(Numeric(9, 6), nullable=True)
     current_lng: Mapped[Decimal | None] = mapped_column(Numeric(9, 6), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -32,6 +34,8 @@ class Rider(Base):
 
     __table_args__ = (
         Index("uq_riders_public_id", "public_id", unique=True),
+        CheckConstraint("capacity >= 1", name="ck_riders_capacity_positive"),
+        CheckConstraint("active_orders_count >= 0", name="ck_riders_active_orders_non_negative"),
         Index(
             "idx_riders_available",
             "is_available",

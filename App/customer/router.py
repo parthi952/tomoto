@@ -1,5 +1,6 @@
 from decimal import Decimal
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from service.order_state import broadcast_order_event
 from passlib.context import CryptContext
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -172,6 +173,8 @@ async def place_order(
         db.add(oi)
 
     await db.commit()
+    await db.refresh(order)
+    await broadcast_order_event(order, event="order.created")
     return {
         "order_id": order.id,
         "order_public_id": order.public_id,

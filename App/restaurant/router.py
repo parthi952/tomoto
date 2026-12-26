@@ -126,44 +126,36 @@ async def list_my_menu(
     return list((await db.execute(stmt)).mappings().all())
 
 
-@router.websocket("/ws/orders/{order_id}")
-async def order_updates_ws(
-    websocket: WebSocket,
+@router.patch("/orders/{order_id}/status")
+async def update_order_status(
     order_id: int,
+    payload: OrderStatusUpdate,
+    request: Request,
+    user: dict = Depends(require_restaurant),
     db: AsyncSession = Depends(get_db),
 ):
-    room = f"order:{order_id}"
-    await manager.connect(room, websocket)
-    try:
-        while True:
-            data = await websocket.receive_json()
-            new_status = data.get("status")
-            if not isinstance(new_status, str) or not new_status:
-                await websocket.send_json({"error": "Invalid status payload"})
-                continue
+    order = await db.get(Order, order_id)
+    if not order or order.restaurant_id != int(user["sub"]):
+        raise HTTPException(status_code=404, detail="Order not found")
 
-            order = await db.get(Order, order_id)
-            if not order:
-                await websocket.send_json({"error": "Order not found"})
-                continue
+    validate_transition(order.status, payload.status, role="restaurant")
+    order.status = payload.status
+    await db.commit()
 
-            role = "rider" if new_status in {"picked_up", "delivered"} else "restaurant"
-            try:
-                validate_transition(order.status, new_status, role)
-            except HTTPException as exc:
-                await websocket.send_json({"error": exc.detail})
-                continue
+    if payload.status in {"ready", "READY"}:
+        redis_client = getattr(request.app.state, "dispatch_redis", None)
+        if redis_client is None:
+            raise HTTPException(status_code=503, detail="Dispatch queue unavailable")
+        try:
+            await enqueue_order_ready(redis_client, order.id)
+        except RedisError as exc:
+            raise HTTPException(status_code=503, detail="Failed to enqueue dispatch job") from exc
 
-            order.status = new_status
-            await db.commit()
-            await db.refresh(order)
-
-            if new_status == "ready":
-                await enqueue_order_ready(websocket.app.state.dispatch_redis, order.id)
-
-            await broadcast_order_event(order, event="order.status_updated")
-    except (WebSocketDisconnect, RuntimeError):
-        manager.disconnect(room, websocket)
+    await broadcast_order_event(order, event="order.status_updated")
+    return {
+        "order_id": order.id,
+        "status": order.status,
+    }
 
 
 @router.post("/menu", status_code=status.HTTP_201_CREATED)
@@ -218,6 +210,17 @@ async def list_restaurant_orders(
         .offset(offset)
     )
     return list((await db.execute(stmt)).mappings().all())
+
+
+@router.websocket("/ws/restaurant/{restaurant_id}")
+async def restaurant_orders_ws(websocket: WebSocket, restaurant_id: int):
+    room = f"restaurant:{restaurant_id}"
+    await manager.connect(room, websocket)
+    try:
+        while True:
+            await websocket.receive_text()
+    except (WebSocketDisconnect, RuntimeError):
+        manager.disconnect(room, websocket)
 
 
 @router.websocket("/ws/orders/{order_id}")

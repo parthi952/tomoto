@@ -72,10 +72,9 @@ class MenuItem(Base):
     )
     name: Mapped[str] = mapped_column(String(150), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
-    image_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    image_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     price: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
     category: Mapped[str | None] = mapped_column(String(80), nullable=True)
-    image_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     is_available: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("TRUE"))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("NOW()")
@@ -110,6 +109,8 @@ class Order(Base):
     status: Mapped[str] = mapped_column(String(30), nullable=False, server_default="pending")
     total_amount: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
     delivery_address: Mapped[str] = mapped_column(Text, nullable=False)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    eta_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("NOW()")
     )
@@ -120,10 +121,19 @@ class Order(Base):
     __table_args__ = (
         Index("uq_orders_public_id", "public_id", unique=True),
         CheckConstraint(
-            "status IN ('pending', 'confirmed', 'preparing', 'ready', 'picked_up', 'delivered', 'cancelled')",
+            "status IN ("
+            "'pending', 'confirmed', 'preparing', 'ready', 'rider_assigned', 'picked_up', 'delivered', 'cancelled', "
+            "'PLACED', 'ACCEPTED', 'READY', 'PICKED_UP', 'DELIVERED', 'CANCELLED'"
+            ")",
             name="ck_orders_status_valid",
         ),
         CheckConstraint("total_amount >= 0", name="ck_orders_total_non_negative"),
+        Index(
+            "uq_orders_idempotency_key",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
         Index("idx_orders_customer_created", "customer_id", desc("created_at")),
         Index("idx_orders_restaurant_status", "restaurant_id", "status", desc("created_at")),
         Index(
